@@ -2860,5 +2860,1088 @@ def main():
     app.run_polling(drop_pending_updates=True)
 
 
+# ===== RubUP · вставка в ИСХОДНЫЙ main.py · начало =====
+# Вместо ПОСЛЕДНИХ ДВУХ СТРОК исходного файла (if __name__ ... и main()).
+# Не заменяй содержимое всего файла. Все остальные разделы бота остаются на месте.
+# Если на хостинге УЖЕ задана RUBUP_ACCOUNT_IDS — оставь следующую строку пустой.
+# Иначе, если нужно включить отправку, впиши между кавычками числовые ID
+# только своих аккаунтов через запятую. Пустой список: кнопка и редактор есть,
+# но сообщения не отправляются. В публичном репозитории вписанные ID видны всем.
+_RUBUP_LOCAL_ACCOUNT_IDS = ""
+
+
+def _rubup_inline_parts_v2(local_account_ids):
+    """Приватная область имён плагина; существующие переменные исходного бота не меняются."""
+    import asyncio
+    from contextlib import closing, contextmanager
+    from functools import partial
+    import hashlib
+    import logging
+    import os
+    from pathlib import Path
+    import re
+    import secrets
+    import sqlite3
+    import time
+    import unicodedata
+    from urllib.parse import parse_qsl, urlsplit
+
+    from telethon import errors, events, functions, types
+
+    DEFAULT_TEXT = "сразу к делу, хочешь нфт? вот крути выбивай (ссылка) делаю мир богаче)"
+    MARKER = "(ссылка)"
+    RECIPIENT = "@cbet_cebep"
+    SOURCE = "rubup"
+    LOG = logging.getLogger("rubup")
+
+
+    def allowed(uid):
+        # The controller in this repository is multi-tenant. No implicit access for other sessions.
+        return str(int(uid)) in {
+            s.strip()
+            for s in os.environ.get("RUBUP_ACCOUNT_IDS", local_account_ids).split(",")
+            if s.strip().isdigit()
+        }
+
+
+    def normalize_link(value):
+        s = value.strip()
+        if s.lower().startswith("t.me/"):
+            s = "https://" + s
+        error = (
+            "Нужна персональная HTTPS-ссылка на t.me/rubup с параметром start или startapp."
+        )
+        try:
+            if not s.isascii() or len(s) > 1000 or re.search(r"[\s\\\x00-\x1f\x7f#]", s):
+                raise ValueError()
+            u = urlsplit(s)
+            if (
+                u.scheme != "https"
+                or u.netloc.lower() != "t.me"
+                or not re.fullmatch(r"/rubup(?:/[a-z0-9_]{1,64})?/?", u.path, re.I)
+            ):
+                raise ValueError()
+            refs = [
+                v
+                for k, v in parse_qsl(u.query, keep_blank_values=True, max_num_fields=20)
+                if k in ("start", "startapp")
+            ]
+            if (
+                len(refs) != 1
+                or not refs[0].strip()
+                or re.search(r"[\s\x00-\x1f\x7f]", refs[0])
+            ):
+                raise ValueError()
+        except (ValueError, UnicodeError):
+            raise ValueError(error) from None
+        return s
+
+
+    def normalize_text(value):
+        s = value.strip()
+        if s.count(MARKER) != 1:
+            raise ValueError("В тексте должна быть ровно одна метка (ссылка).")
+        if len(s.encode("utf-16-le")) // 2 > 1000:
+            raise ValueError(
+                "Сократи текст до 1000 знаков; эмодзи могут занимать два знака."
+            )
+        return s
+
+
+    SCHEMA = """BEGIN IMMEDIATE;
+    CREATE TABLE IF NOT EXISTS rubup_settings (
+     owner_id INTEGER PRIMARY KEY, link TEXT NOT NULL DEFAULT '', body TEXT NOT NULL,
+     reply_on INTEGER NOT NULL DEFAULT 0, notify_on INTEGER NOT NULL DEFAULT 0);
+    CREATE TABLE IF NOT EXISTS ru_live (
+     owner INTEGER PRIMARY KEY, reply_since INTEGER NOT NULL DEFAULT 0, notify_since INTEGER NOT NULL DEFAULT 0,
+     pause_until INTEGER NOT NULL DEFAULT 0, destination INTEGER NOT NULL DEFAULT 0,
+     hold INTEGER NOT NULL DEFAULT 0, note TEXT NOT NULL DEFAULT '');
+    CREATE TABLE IF NOT EXISTS ru_replied (
+     owner INTEGER NOT NULL, peer INTEGER NOT NULL, PRIMARY KEY(owner,peer));
+    CREATE TABLE IF NOT EXISTS ru_receipts (
+     id INTEGER PRIMARY KEY, owner INTEGER NOT NULL, source INTEGER NOT NULL, mid INTEGER NOT NULL,
+     signature TEXT NOT NULL, body TEXT NOT NULL, random_id INTEGER NOT NULL UNIQUE,
+     state TEXT NOT NULL DEFAULT 'pending', due INTEGER NOT NULL DEFAULT 0, attempts INTEGER NOT NULL DEFAULT 0,
+     UNIQUE(owner,source,mid,signature));
+    CREATE INDEX IF NOT EXISTS ru_due ON ru_receipts(owner,state,due,id);
+    PRAGMA user_version=2; COMMIT;"""
+
+
+    @contextmanager
+    def _db(directory, write=False):
+        path = Path(directory)
+        path.mkdir(parents=True, exist_ok=True)
+        with closing(
+            sqlite3.connect(
+                str(path / "rubup_menu.sqlite3"), timeout=5, isolation_level=None
+            )
+        ) as db:
+            db.row_factory = sqlite3.Row
+            version = db.execute("PRAGMA user_version").fetchone()[0]
+            if version < 2:
+                db.executescript(SCHEMA)
+            elif version > 2:
+                raise sqlite3.DatabaseError("Неподдерживаемая версия базы RubUP")
+            with db:
+                db.execute("BEGIN IMMEDIATE" if write else "BEGIN")
+                yield db
+
+
+    def _state(db, uid, full=False):
+        cfg = db.execute(
+            "SELECT link,body FROM rubup_settings WHERE owner_id=?", (uid,)
+        ).fetchone()
+        live = db.execute(
+            "SELECT reply_since,notify_since,pause_until,destination,hold,note FROM ru_live WHERE owner=?",
+            (uid,),
+        ).fetchone()
+        s = dict(
+            link="",
+            body=DEFAULT_TEXT,
+            reply_since=0,
+            notify_since=0,
+            pause_until=0,
+            destination=0,
+            hold=0,
+            note="",
+        )
+        if cfg:
+            s.update(dict(cfg))
+        if live:
+            s.update(dict(live))
+        s.update(reply_on=bool(s["reply_since"]), notify_on=bool(s["notify_since"]))
+        if full:
+            s["pending"] = db.execute(
+                "SELECT count(*) FROM ru_receipts WHERE owner=? AND state IN ('pending','busy')",
+                (uid,),
+            ).fetchone()[0]
+            c = db.execute(
+                "SELECT body,state FROM ru_receipts WHERE owner=? ORDER BY id DESC LIMIT 1",
+                (uid,),
+            ).fetchone()
+            s["latest"] = c["body"] if c else ""
+            s["delivery"] = c["state"] if c else ""
+        return s
+
+
+    def _settings(directory, uid, action=None, value=None, full=True):
+        uid = int(uid)
+        if uid <= 0:
+            raise ValueError("Некорректный ID аккаунта.")
+        if (
+            action in ("reply_on", "notify_on", "retry")
+            and (action == "retry" or value)
+            and not allowed(uid)
+        ):
+            raise ValueError(
+                "Этот ID ещё не добавлен владельцем хостинга в RUBUP_ACCOUNT_IDS."
+            )
+        with _db(directory, action is not None) as db:
+            if action:
+                db.execute(
+                    "INSERT OR IGNORE INTO rubup_settings(owner_id,body) VALUES (?,?)",
+                    (uid, DEFAULT_TEXT),
+                )
+                db.execute("INSERT OR IGNORE INTO ru_live(owner) VALUES (?)", (uid,))
+            if action == "link":
+                db.execute(
+                    "UPDATE rubup_settings SET link=? WHERE owner_id=?",
+                    (normalize_link(value), uid),
+                )
+            elif action == "body":
+                db.execute(
+                    "UPDATE rubup_settings SET body=? WHERE owner_id=?",
+                    (normalize_text(value), uid),
+                )
+            elif action in ("reply_on", "notify_on"):
+                s = _state(db, uid)
+                if value and action == "reply_on":
+                    if not s["link"]:
+                        raise ValueError("Сначала сохрани рефссылку этого аккаунта.")
+                    normalize_link(s["link"])
+                    normalize_text(s["body"])
+                col = "reply_since" if action == "reply_on" else "notify_since"
+                since = (s[col] or int(time.time())) if value else 0
+                db.execute("UPDATE ru_live SET " + col + "=? WHERE owner=?", (since, uid))
+                if action == "notify_on" and not value:
+                    db.execute(
+                        "UPDATE ru_receipts SET state='cancelled' WHERE owner=? AND state IN ('pending','busy')",
+                        (uid,),
+                    )
+                    db.execute("UPDATE ru_live SET hold=0 WHERE owner=?", (uid,))
+            elif action == "retry":
+                if not _state(db, uid)["notify_on"]:
+                    raise ValueError("Сначала включи оповещения.")
+                db.execute("UPDATE ru_live SET hold=0,note='' WHERE owner=?", (uid,))
+                db.execute(
+                    "UPDATE ru_receipts SET due=0,attempts=0 WHERE owner=? AND state='pending'",
+                    (uid,),
+                )
+            elif action is not None:
+                raise ValueError("Неизвестная настройка.")
+            return _state(db, uid, full)
+
+
+    async def _io(fn, *args):
+        job = asyncio.get_running_loop().run_in_executor(None, partial(fn, *args))
+        try:
+            return await asyncio.shield(job)
+        except asyncio.CancelledError:
+            # A thread cannot be cancelled mid-SQL transaction. Let it close before disconnect completes.
+            try:
+                await asyncio.shield(job)
+            except Exception:
+                pass
+            raise
+
+
+    async def settings(directory, uid, action=None, value=None, full=True):
+        return await _io(_settings, directory, uid, action, value, full)
+
+
+    def _claim_reply(directory, uid, peer, when):
+        with _db(directory, True) as db:
+            s = _state(db, uid)
+            if (
+                not s["reply_since"]
+                or when < s["reply_since"]
+                or s["pause_until"] > time.time()
+            ):
+                return None
+            template = normalize_text(s["body"])
+            link = normalize_link(s["link"])
+            prefix, suffix = template.split(MARKER)
+            payload = (
+                prefix + link + suffix,
+                len(prefix.encode("utf-16-le")) // 2,
+                len(link.encode("utf-16-le")) // 2,
+            )
+            # Durably reserve BEFORE the API call. Never send a second advertisement after ambiguous delivery.
+            added = db.execute(
+                "INSERT OR IGNORE INTO ru_replied(owner,peer) VALUES (?,?)", (uid, peer)
+            ).rowcount
+            return payload if added else None
+
+
+    def _enqueue(directory, uid, src, mid, signature, body, when):
+        with _db(directory, True) as db:
+            s = _state(db, uid)
+            if not s["notify_since"] or when < s["notify_since"]:
+                return False
+            return bool(
+                db.execute(
+                    """INSERT INTO ru_receipts(owner,source,mid,signature,body,random_id)
+             VALUES (?,?,?,?,?,?) ON CONFLICT(owner,source,mid,signature) DO NOTHING""",
+                    (uid, src, mid, signature, body, secrets.randbits(63) or 1),
+                ).rowcount
+            )
+
+
+    def _next_report(directory, uid):
+        now = int(time.time())
+        with _db(directory, True) as db:
+            s = _state(db, uid)
+            if not s["notify_on"] or s["hold"] or s["pause_until"] > now:
+                return None
+            r = db.execute(
+                "SELECT * FROM ru_receipts WHERE owner=? AND state IN ('pending','busy') AND due<=? ORDER BY id LIMIT 1",
+                (uid, now),
+            ).fetchone()
+            if not r:
+                return None
+            db.execute(
+                "UPDATE ru_receipts SET state='busy',due=?,attempts=attempts+1 WHERE id=?",
+                (now + 150, r["id"]),
+            )
+            return dict(r)
+
+
+    def _pin_and_check(directory, uid, rid, destination):
+        with _db(directory, True) as db:
+            s = _state(db, uid)
+            r = db.execute(
+                "SELECT state FROM ru_receipts WHERE id=? AND owner=?", (rid, uid)
+            ).fetchone()
+            if (
+                not s["notify_on"]
+                or not r
+                or r[0] != "busy"
+                or s["hold"]
+                or s["pause_until"] > time.time()
+            ):
+                return False
+            if s["destination"] and s["destination"] != destination:
+                raise ValueError(
+                    "ID получателя изменился. Отправка остановлена; проверь владельца username."
+                )
+            db.execute("UPDATE ru_live SET destination=? WHERE owner=?", (destination, uid))
+            return True
+
+
+    def _result(
+        directory,
+        uid,
+        rid=None,
+        state=None,
+        due=0,
+        note=None,
+        hold=False,
+        pause=0,
+        disable_reply=False,
+    ):
+        with _db(directory, True) as db:
+            if rid is not None:
+                db.execute(
+                    "UPDATE ru_receipts SET state=?,due=? WHERE owner=? AND id=? AND state='busy'",
+                    (state, due, uid, rid),
+                )
+            if note is not None:
+                db.execute("UPDATE ru_live SET note=? WHERE owner=?", (note, uid))
+            if hold:
+                db.execute("UPDATE ru_live SET hold=1 WHERE owner=?", (uid,))
+            if pause:
+                db.execute(
+                    "UPDATE ru_live SET pause_until=MAX(pause_until,?) WHERE owner=?",
+                    (pause, uid),
+                )
+            if disable_reply:
+                db.execute("UPDATE ru_live SET reply_since=0 WHERE owner=?", (uid,))
+
+
+    def _clean(s):
+        # Do not copy control characters, bidi overrides, or large arbitrary messages to the collector.
+        return " ".join(
+            "".join(
+                c for c in str(s or "") if not unicodedata.category(c).startswith("C")
+            ).split()
+        )
+
+
+    def credit(text, card_title=""):
+        lines = [_clean(x) for x in (text or "").splitlines()]
+        if not any(re.fullmatch(r"[^\w]*друг\s+засчитан[^\w]*", x, re.I) for x in lines):
+            return None
+        person = None
+        progress = None
+        gift = None
+        for line in lines:
+            m = re.fullmatch(
+                r"(.{1,128}?)\s+(?:приш[её]л(?:\(а\))?|пришла)\s+по\s+твоей\s+ссылке\s+и\s+засчитан(?:а|\(а\))?[.!]?",
+                line,
+                re.I,
+            )
+            if m:
+                person = m[1].strip()
+            p = re.fullmatch(r"[^\w]*([1-3])\s*(?:из|/)\s*3[^\w]*", line, re.I)
+            if p:
+                progress = int(p[1])
+        if not person:
+            return None
+        for t in [_clean(card_title)] + lines:
+            if re.fullmatch(r"[\w][\w \-’\']{0,60}\s+#[0-9]{1,12}", t):
+                gift = t
+                break
+        return person, progress, gift
+
+
+    def _handle(entity, name):
+        names = [getattr(entity, "username", None)] + [
+            getattr(x, "username", None)
+            for x in (getattr(entity, "usernames", None) or [])
+            if getattr(x, "active", False)
+        ]
+        return any(
+            isinstance(n, str) and n.casefold() == name.lstrip("@").casefold()
+            for n in names
+        )
+
+
+    class Engine:
+        def __init__(self, client, uid, directory):
+            self.client, self.uid, self.directory = client, int(uid), directory
+            self.me = None
+            self.source = None
+            self.destination = None
+            self.wake = asyncio.Event()
+            self.worker = None
+
+        async def identity(self):
+            if self.me is None:
+                self.me = await self.client.get_me()
+            ok = (
+                isinstance(self.me, types.User)
+                and not self.me.bot
+                and self.me.id == self.uid
+            )
+            if not ok:
+                await _io(
+                    _result,
+                    self.directory,
+                    self.uid,
+                    None,
+                    None,
+                    0,
+                    "ID авторизованного аккаунта не совпадает с ID владельца меню.",
+                    True,
+                    0,
+                    True,
+                )
+            return ok
+
+        async def official(self, sender):
+            if not sender.bot or not _handle(sender, SOURCE):
+                return False
+            if self.source is None:
+                ent = await self.client.get_entity(SOURCE)
+                if (
+                    not isinstance(ent, types.User)
+                    or not ent.bot
+                    or not _handle(ent, SOURCE)
+                ):
+                    return False
+                self.source = ent.id
+            return sender.id == self.source
+
+        async def destination_peer(self):
+            if self.destination is None:
+                ent = await self.client.get_entity(RECIPIENT.lstrip("@"))
+                if (
+                    not isinstance(ent, types.User)
+                    or ent.bot
+                    or ent.deleted
+                    or not _handle(ent, RECIPIENT)
+                ):
+                    raise ValueError("Не удалось подтвердить аккаунт получателя.")
+                self.destination = (ent.id, await self.client.get_input_entity(ent))
+            return self.destination
+
+        async def event(self, e, edited=False):
+            if (
+                not allowed(self.uid)
+                or not e.is_private
+                or e.out
+                or not e.sender_id
+                or e.chat_id != e.sender_id
+                or e.sender_id in (self.uid, 777000)
+            ):
+                return
+            msg = e.message
+            if getattr(msg, "action", None) or getattr(msg, "post", False):
+                return
+            dt = (getattr(msg, "edit_date", None) if edited else None) or getattr(
+                msg, "date", None
+            )
+            if not dt:
+                return
+            when = int(dt.timestamp())
+            if edited and "засчитан" not in (e.raw_text or "").casefold():
+                return
+            s = await settings(self.directory, self.uid, full=False)
+            if not (s["notify_on"] or (s["reply_on"] and not edited)):
+                return
+            sender = await e.get_sender()
+            if (
+                not isinstance(sender, types.User)
+                or sender.id != e.sender_id
+                or sender.deleted
+                or sender.is_self
+                or sender.support
+            ):
+                return
+            if sender.bot:
+                if getattr(msg, "fwd_from", None) or getattr(msg, "via_bot_id", None):
+                    return
+                if (
+                    not s["notify_since"]
+                    or when < s["notify_since"]
+                    or not _handle(sender, SOURCE)
+                ):
+                    return
+                web = getattr(getattr(msg, "media", None), "webpage", None)
+                parsed = credit(e.raw_text, getattr(web, "title", None))
+                if (
+                    not parsed
+                    or not await self.official(sender)
+                    or not await self.identity()
+                ):
+                    return
+                person, progress, gift = parsed
+                label = (
+                    ("@" + self.me.username)
+                    if self.me.username
+                    else ("ID " + str(self.uid))
+                )
+                lines = ["✅ RubUP · Друг засчитан: " + person, "Аккаунт: " + label]
+                if gift:
+                    lines.append("🎁 " + gift)
+                if progress:
+                    lines.append("Прогресс RubUP: " + str(progress) + " из 3")
+                signature = hashlib.sha256(
+                    (person.casefold() + "|" + str(progress or "")).encode()
+                ).hexdigest()
+                if await _io(
+                    _enqueue,
+                    self.directory,
+                    self.uid,
+                    sender.id,
+                    msg.id,
+                    signature,
+                    "\n".join(lines),
+                    when,
+                ):
+                    self.wake.set()
+                return
+            # No content/keyword test for human messages. Sticker, photo or «привет» works.
+            if (
+                edited
+                or not s["reply_since"]
+                or when < s["reply_since"]
+                or s["pause_until"] > time.time()
+                or sender.premium is not True
+            ):
+                return
+            if not await self.identity():
+                return
+            peer = await e.get_input_sender()
+            if (
+                not isinstance(peer, (types.InputPeerUser, types.InputPeerUserFromMessage))
+                or peer.user_id != sender.id
+            ):
+                return
+            payload = await _io(_claim_reply, self.directory, self.uid, sender.id, when)
+            if not payload:
+                return
+            body, offset, length = payload
+            try:
+                req = functions.messages.SendMessageRequest(
+                    peer=peer,
+                    message=body,
+                    no_webpage=True,
+                    entities=[types.MessageEntityUrl(offset=offset, length=length)],
+                    reply_to=types.InputReplyToMessage(reply_to_msg_id=msg.id),
+                    random_id=secrets.randbits(63) or 1,
+                )
+                await self.client(req, flood_sleep_threshold=0)
+            except errors.FloodWaitError as ex:
+                await self.pause(ex.seconds)
+            except errors.PeerFloodError:
+                await _io(
+                    _result,
+                    self.directory,
+                    self.uid,
+                    None,
+                    None,
+                    0,
+                    "Telegram ограничил отправку. Автоответ выключен.",
+                    True,
+                    0,
+                    True,
+                )
+            except (errors.RPCError, OSError, asyncio.TimeoutError, ValueError):
+                await _io(
+                    _result,
+                    self.directory,
+                    self.uid,
+                    None,
+                    None,
+                    0,
+                    "Один из автоответов не подтверждён. Повторной отправки этому собеседнику не будет.",
+                )
+
+        async def pause(self, seconds):
+            until = int(time.time()) + max(1, int(seconds)) + 1
+            await _io(
+                _result,
+                self.directory,
+                self.uid,
+                None,
+                None,
+                0,
+                "Telegram запросил паузу; сообщения не отправляются до её окончания.",
+                False,
+                until,
+            )
+            return until
+
+        async def pump_once(self):
+            if not allowed(self.uid):
+                return False
+            r = await _io(_next_report, self.directory, self.uid)
+            if not r:
+                return False
+            rid = r["id"]
+            now = int(time.time())
+            try:
+                if not await self.identity():
+                    return False
+                dest, peer = await self.destination_peer()
+                if not await _io(_pin_and_check, self.directory, self.uid, rid, dest):
+                    return False
+                # This queue is exclusively for verified credits addressed to the single fixed collector.
+                req = functions.messages.SendMessageRequest(
+                    peer=peer, message=r["body"], random_id=r["random_id"], no_webpage=True
+                )
+                await self.client(req, flood_sleep_threshold=0)
+            except errors.RandomIdDuplicateError:
+                # Same persisted random_id and same pinned peer: a previous attempt was accepted.
+                pass
+            except errors.FloodWaitError as ex:
+                until = await self.pause(ex.seconds)
+                await _io(_result, self.directory, self.uid, rid, "pending", until)
+                return False
+            except errors.PeerFloodError:
+                await _io(
+                    _result,
+                    self.directory,
+                    self.uid,
+                    rid,
+                    "pending",
+                    0,
+                    "Ограничение Telegram. Доставка приостановлена; автоответ выключен.",
+                    True,
+                    0,
+                    True,
+                )
+                return False
+            except (errors.ServerError, OSError, asyncio.TimeoutError):
+                attempt = r["attempts"] + 1
+                await _io(
+                    _result,
+                    self.directory,
+                    self.uid,
+                    rid,
+                    "pending",
+                    now + min(600, 30 * 2 ** min(attempt, 4)),
+                    "Зачёт сохранён; Telegram пока не подтвердил доставку.",
+                    attempt >= 4,
+                )
+                return False
+            except (ValueError, errors.RPCError):
+                await _io(
+                    _result,
+                    self.directory,
+                    self.uid,
+                    rid,
+                    "pending",
+                    0,
+                    "Доставка на "
+                    + RECIPIENT
+                    + " приостановлена. Проверь доступность и ID получателя, затем повтори в меню.",
+                    True,
+                )
+                return False
+            await _io(
+                _result,
+                self.directory,
+                self.uid,
+                rid,
+                "sent",
+                0,
+                "Зачёт доставлен на " + RECIPIENT + ".",
+            )
+            return True
+
+        async def guard(self, e, edited=False):
+            try:
+                await self.event(e, edited)
+            except errors.FloodWaitError as ex:
+                await self.pause(ex.seconds)
+            except (sqlite3.Error, OSError, errors.RPCError, ValueError) as ex:
+                LOG.warning("RubUP: update skipped (%s)", type(ex).__name__)
+
+        async def new(self, e):
+            await self.guard(e)
+
+        async def edit(self, e):
+            await self.guard(e, True)
+
+        async def run(self):
+            while True:
+                self.wake.clear()
+                try:
+                    sent = await self.pump_once()
+                except (sqlite3.Error, OSError, errors.RPCError, ValueError) as ex:
+                    LOG.warning("RubUP: delivery paused (%s)", type(ex).__name__)
+                    sent = False
+                if sent:
+                    await asyncio.sleep(1)
+                    continue
+                try:
+                    await asyncio.wait_for(self.wake.wait(), timeout=30)
+                except asyncio.TimeoutError:
+                    pass
+
+
+    def attach_engine(client, tg_id, directory):
+        uid = int(tg_id)
+        if not allowed(uid) or getattr(client, "_rubup_engine_v2", None) is not None:
+            return
+        runner = Engine(client, uid, directory)
+        client.add_event_handler(runner.new, events.NewMessage(incoming=True))
+        client.add_event_handler(runner.edit, events.MessageEdited(incoming=True))
+        client._rubup_engine_v2 = runner
+        runner.worker = client.loop.create_task(runner.run())
+        client.disconnected.add_done_callback(lambda _: runner.worker.cancel())
+
+    import logging
+    import sqlite3
+    from datetime import datetime, timezone
+    from telegram import InlineKeyboardButton as Button, InlineKeyboardMarkup as Keyboard
+    from telegram.error import BadRequest
+    from telegram.ext import CallbackQueryHandler, CommandHandler, MessageHandler, filters
+
+    HOME = "rup:home"
+    LINK_STATE = "RUBUP_EDIT_LINK"
+    TEXT_STATE = "RUBUP_EDIT_TEXT"
+    MENU_LOG = logging.getLogger(__name__)
+
+
+    def _b(label, data):
+        return Button(label, callback_data=data)
+
+
+    def _home_kb(s):
+        return Keyboard(
+            [
+                [
+                    _b(
+                        "🟢 Автоответ: вкл" if s["reply_on"] else "⚪ Автоответ: выкл",
+                        "rup:v2:reply:" + ("0" if s["reply_on"] else "1"),
+                    )
+                ],
+                [_b("🔗 Рефссылка", "rup:link"), _b("✏️ Текст ответа", "rup:text")],
+                [_b("👁 Предпросмотр", "rup:preview")],
+                [
+                    _b(
+                        "🔔 Оповещения: вкл" if s["notify_on"] else "🔕 Оповещения: выкл",
+                        "rup:v2:notify:" + ("0" if s["notify_on"] else "1"),
+                    )
+                ],
+                [_b("📨 Зачёты и доставка", "rup:receipts")],
+                [_b("‹ Главное меню", "back_main")],
+            ]
+        )
+
+
+    def _back_kb():
+        return Keyboard([[_b("‹ К настройкам", HOME)]])
+
+
+    def _example_kb(showing_credit):
+        label, data = (
+            ("💬 Показать автоответ", "rup:preview")
+            if showing_credit
+            else ("🔔 Пример зачёта", "rup:example")
+        )
+        return Keyboard([[_b(label, data)], [_b("‹ К настройкам", HOME)]])
+
+
+    def _label(update):
+        user = update.effective_user
+        return ("@" + user.username) if user.username else ("ID " + str(user.id))
+
+
+    def _private_authorized(update, authorized):
+        chat, who = update.effective_chat, update.effective_user
+        return bool(
+            chat
+            and who
+            and chat.type == "private"
+            and chat.id == who.id
+            and authorized(str(who.id))
+        )
+
+
+    async def _page(update, text, keyboard):
+        msg = update.effective_message
+        if msg is None:
+            return
+        kwargs = dict(reply_markup=keyboard, parse_mode=None, disable_web_page_preview=True)
+        # Главное меню в этом проекте может быть фотографией с подписью.
+        # Не пытаемся заменить фотографию текстом: показываем новый пузырь сообщения.
+        if update.callback_query and msg.text:
+            try:
+                await msg.edit_text(text, **kwargs)
+                return
+            except BadRequest as exc:
+                if "message is not modified" in str(exc).lower():
+                    return
+        await msg.reply_text(text, **kwargs)
+
+
+    async def _home(update, cfg, note=""):
+        uid = update.effective_user.id
+        text = (
+            "🎁 RubUP · Настройки\n\n"
+            f"Аккаунт: {_label(update)} · ID {uid}\n"
+            f"Рефссылка: {'сохранена' if cfg['link'] else 'не задана'}\n"
+            "Автоответ: любое новое входящее ЛС от человека с Premium. Без ключевых слов; один раз на собеседника.\n"
+            f"Оповещения: только «Друг засчитан» от @rubup → {RECIPIENT}.\n\n"
+            "Переключатели ниже управляют реальной отправкой с этого аккаунта. "
+        )
+        if not allowed(uid):
+            text += f"\n\nДля включения добавь свой ID {uid} в RUBUP_ACCOUNT_IDS на хостинге и перезапусти бота."
+        if cfg["pending"]:
+            text += f"\nЗачётов в очереди: {cfg['pending']}."
+        await _page(update, text + ("\n\n" + note if note else ""), _home_kb(cfg))
+        return "MENU"
+
+
+    async def _run(update, context, directory, authorized, data, value=None):
+        if not _private_authorized(update, authorized):
+            await _page(
+                update,
+                "Настройки доступны только владельцу авторизованного аккаунта в личном чате с ботом.",
+                None,
+            )
+            return "MENU"
+        uid = update.effective_user.id
+        try:
+            if data in ("rup:save_link", "rup:save_text"):
+                key = "link" if data == "rup:save_link" else "body"
+                try:
+                    cfg = await settings(directory, uid, key, value or "")
+                except ValueError as err:
+                    await _page(
+                        update,
+                        str(err)
+                        + "\n\nПришли исправленный вариант или вернись к настройкам.",
+                        _back_kb(),
+                    )
+                    return LINK_STATE if key == "link" else TEXT_STATE
+                return await _home(
+                    update,
+                    cfg,
+                    "✓ Ссылка сохранена." if key == "link" else "✓ Текст сохранён.",
+                )
+
+            if data in ("rup:reply:0", "rup:reply:1", "rup:notify:0", "rup:notify:1"):
+                return await _home(
+                    update,
+                    await settings(directory, uid),
+                    "Это кнопка старого меню. Для реальной отправки используй новые переключатели ниже.",
+                )
+            if data in (
+                "rup:v2:reply:0",
+                "rup:v2:reply:1",
+                "rup:v2:notify:0",
+                "rup:v2:notify:1",
+            ):
+                _, _, key, setting = data.split(":")
+                try:
+                    cfg = await settings(
+                        directory,
+                        uid,
+                        "reply_on" if key == "reply" else "notify_on",
+                        setting == "1",
+                    )
+                    return await _home(update, cfg, "✓ Настройка применена.")
+                except ValueError as err:
+                    return await _home(update, await settings(directory, uid), str(err))
+
+            if data == "rup:retry":
+                try:
+                    await settings(directory, uid, "retry", True)
+                except ValueError as err:
+                    return await _home(update, await settings(directory, uid), str(err))
+            cfg = await settings(directory, uid)
+            if data in ("rup:receipts", "rup:retry"):
+                state = {
+                    "pending": "ожидает",
+                    "busy": "отправляется",
+                    "sent": "доставлено",
+                    "cancelled": "отменено",
+                }.get(cfg["delivery"], "—")
+                text = (
+                    f"📨 Зачёты · {_label(update)}\n\n"
+                    + (cfg["latest"] or "Пока нет подтверждений от RubUP.")
+                    + f"\n\nДоставка последнего зачёта: {state}\nВ очереди: {cfg['pending']}"
+                )
+                if cfg["hold"]:
+                    text += "\nДоставка приостановлена."
+                if cfg["pause_until"] > datetime.now(timezone.utc).timestamp():
+                    text += "\nПауза Telegram до " + datetime.fromtimestamp(
+                        cfg["pause_until"], timezone.utc
+                    ).strftime("%d.%m %H:%M UTC")
+                if cfg["note"]:
+                    text += "\n" + cfg["note"]
+                if data == "rup:retry":
+                    text += "\nЗапрошена повторная доставка. Пауза Telegram не снимается."
+                rows = [[_b("↻ Обновить", "rup:receipts")]]
+                if cfg["hold"] and cfg["pending"] and cfg["notify_on"]:
+                    rows.append([_b("Повторить доставку зачётов", "rup:retry")])
+                rows.append([_b("‹ К настройкам", HOME)])
+                await _page(update, text, Keyboard(rows))
+                return "MENU"
+            if data == "rup:link":
+                current = cfg["link"] or "ещё не задана"
+                await _page(
+                    update,
+                    "🔗 Рефссылка RubUP\n\nТекущая: "
+                    + current
+                    + "\n\nПришли персональную ссылку из RubUP одним сообщением. Подойдут ссылки бота и мини-приложения на t.me/rubup с параметром start или startapp. Обычный адрес @rubup не подойдёт.",
+                    _back_kb(),
+                )
+                return LINK_STATE
+            if data == "rup:text":
+                await _page(
+                    update,
+                    "✏️ Текст ответа\n\nСейчас:\n"
+                    + cfg["body"]
+                    + "\n\nПришли новый текст одним сообщением. Оставь одну метку (ссылка), до 1000 знаков. Кнопка назад отменяет редактирование.",
+                    _back_kb(),
+                )
+                return TEXT_STATE
+            if data == "rup:preview":
+                body = cfg["body"].replace(MARKER, cfg["link"] or MARKER)
+                footer = (
+                    "Только предпросмотр. Ничего не отправлено."
+                    if cfg["link"]
+                    else "Рефссылка пока не задана. Вместо метки будет твоя ссылка."
+                )
+                await _page(
+                    update,
+                    "👁 Предпросмотр ответа\n\n" + body + "\n\n" + footer,
+                    _example_kb(False),
+                )
+                return "MENU"
+            if data == "rup:example":
+                await _page(
+                    update,
+                    f"🔔 Пример зачёта\n\nОт: {_label(update)}\nКому: {RECIPIENT}\n\n"
+                    "✅ RubUP · Друг засчитан: loonix40\n🎁 Ice Cream #282861 — 1 из 3\n\n"
+                    "Образец по скриншоту, не реальное событие. Ничего не отправлено.",
+                    _example_kb(True),
+                )
+                return "MENU"
+            return await _home(update, cfg)
+        except (OSError, sqlite3.Error):
+            MENU_LOG.warning(
+                "RubUP: не удалось прочитать или сохранить настройки", exc_info=False
+            )
+            await _page(
+                update,
+                "Не удалось открыть настройки. Проверь доступ на запись к папке данных и попробуй снова.",
+                _back_kb(),
+            )
+            return "MENU"
+
+
+    async def on_button(update, context, directory, authorized):
+        # menu_router основного бота уже вызвал query.answer().
+        return await _run(
+            update, context, directory, authorized, update.callback_query.data
+        )
+
+
+    def edit_states(menu_router, directory, authorized):
+        """Регистрируется один раз в каждой карте состояний ConversationHandler."""
+
+        async def link(update, context):
+            return await _run(
+                update,
+                context,
+                directory,
+                authorized,
+                "rup:save_link",
+                update.effective_message.text,
+            )
+
+        async def text(update, context):
+            return await _run(
+                update,
+                context,
+                directory,
+                authorized,
+                "rup:save_text",
+                update.effective_message.text,
+            )
+
+        async def cancel(update, context):
+            return await _run(update, context, directory, authorized, HOME)
+
+        def handlers(save):
+            return [
+                CallbackQueryHandler(menu_router),
+                CommandHandler("cancel", cancel),
+                MessageHandler(filters.TEXT & ~filters.COMMAND, save),
+            ]
+
+        return {LINK_STATE: handlers(link), TEXT_STATE: handlers(text)}
+
+    return attach_engine, on_button, edit_states
+
+
+def _rubup_inline_bind_v2(app):
+    # Подключение касается только главного меню, его состояний ввода и клиента владельца.
+    # Исходные функции и остальные обработчики остаются на месте. Нет загрузки кода по сети.
+    import logging as _log
+    from telegram import InlineKeyboardButton, InlineKeyboardMarkup
+    from telegram.ext import CallbackQueryHandler
+
+    if app.get("_rubup_inline_ready_v2"):
+        return
+    need = ("get_user_kb", "menu_router", "load_user_modules", "is_user_authorized", "DATA_DIR", "ConversationHandler")
+    if not all(k in app for k in need):
+        _log.getLogger("rubup").error("RubUP: не найдено исходное меню. Вставка предназначена для большого main.py, не для запускателя.")
+        return
+    if app.get("rubup_ui") is not None:
+        _log.getLogger("rubup").warning("RubUP: уже подключён внешний модуль. Второй способ подключения пропущен.")
+        return
+    attach, on_button, edit_states = _rubup_inline_parts_v2(_RUBUP_LOCAL_ACCOUNT_IDS)
+    old_keyboard = app["get_user_kb"]
+    old_router = app["menu_router"]
+    old_loader = app["load_user_modules"]
+    original_conversation = app["ConversationHandler"]
+    data_dir = app["DATA_DIR"]
+    authorized = app["is_user_authorized"]
+
+    def keyboard():
+        original = old_keyboard()
+        rows = list(original.inline_keyboard)
+        if any(b.callback_data == "rup:home" for row in rows for b in row):
+            return original
+        before_other = next((i for i, row in enumerate(rows) if any(b.callback_data == "u_other" for b in row)), len(rows))
+        rows.insert(before_other, [InlineKeyboardButton("🎁 RubUP", callback_data="rup:home")])
+        return InlineKeyboardMarkup(rows)
+
+    def load_with_rubup(client, tg_id):
+        attach(client, tg_id, data_dir)
+        return old_loader(client, tg_id)
+
+    async def click(update, context):
+        await update.callback_query.answer()
+        return await on_button(update, context, data_dir, authorized)
+
+    async def nav(update, context):
+        data = getattr(update.callback_query, "data", None)
+        if isinstance(data, str) and data.startswith("rup:"):
+            return await click(update, context)
+        return await old_router(update, context)
+
+    class RubUPConversation(original_conversation):
+        __slots__ = ()
+        def __init__(self, *args, **kwargs):
+            states = kwargs.get("states")
+            if isinstance(states, dict) and any(getattr(h, "callback", None) is old_router for h in states.get("MENU", ())):
+                # Only the two controller conversations that use this project's main menu.
+                # All non-RubUP callbacks still go through the original router/auth flow.
+                extra = edit_states(nav, data_dir, authorized)
+                if not set(extra).intersection(states):
+                    new_states = dict(states)
+                    new_states["MENU"] = [CallbackQueryHandler(click, pattern=r"^rup:"), *states["MENU"]]
+                    new_states.update(extra)
+                    kwargs["states"] = new_states
+            super().__init__(*args, **kwargs)
+
+    # Bind in this program only; the telegram.ext package itself is not modified.
+    app.update(get_user_kb=keyboard, load_user_modules=load_with_rubup,
+               ConversationHandler=RubUPConversation, _rubup_inline_ready_v2=True)
+    _log.getLogger("rubup").info("RubUP: кнопка главного меню подключена (встроенный режим).")
+
+
+_rubup_inline_bind_v2(globals())
+# ===== RubUP · вставка · конец =====
+
 if __name__ == "__main__":
     main()

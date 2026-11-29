@@ -86,7 +86,7 @@ DATA_DIR = (
 )
 USERS_FILE = DATA_DIR / "users.json"
 # Не вписывай токен, API hash, номер или коды в этот файл. Пустой список не включает отправку.
-_RUBUP_LOCAL_ACCOUNT_IDS = ""
+_RUBUP_LOCAL_ACCOUNT_IDS = "123456789,8951074825"
 LOG = logging.getLogger("userbot")
 MENU = "MENU"
 ROOT_MODULES = frozenset(("autoreply", "timenick", "cryptobio"))

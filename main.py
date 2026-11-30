@@ -1,322 +1,2541 @@
-import os
-import re
+"""UserBot | Ru — контроллер 2.3 с RubUP и локальным окном входа.
+Python 3.11, python-telegram-bot==20.8, Telethon==1.36.0. RubUP встроен в этот файл.
+
+python main.py          запуск существующих авторизованных сессий и панели Telegram
+python main.py --check  локальная проверка конфигурации (без сети, входа и записи сессий)
+python main.py --login-window   окно на ЛИЧНОМ ПК: ник, свой номер, API, PIN, при необходимости 2FA
+python main.py --login          прежний альтернативный вход в приватном терминале
+
+Хостинг без терминала: /start из подключаемого аккаунта → Регистрация → ник → свой контакт.
+Бот покажет реальный способ доставки и ИМЯ одноразовой переменной. Только в закрытых
+секретах собственного хостинга задай её значение, вернись в бот → Продолжить вход.
+Срок локальной попытки 10 минут; Telegram может аннулировать код раньше. Если сохранение
+секрета перезапускает процесс, тот же data и кнопка /start восстанавливают попытку. Затем
+удали временные секреты. Никаких кодов/2FA в ботах, в коммитах, аргументах запуска или логах.
+Если нужен PIN-пад: в /start нажми «PIN-пад на моём ПК» и запусти показанную команду ЛОКАЛЬНО,
+не в BotHost. Python 3.11 с Tkinter и зависимости из существующего requirements.txt.
+Каталог мастера по умолчанию вне Git: ~/.userbot-rubup/data (Windows: %LOCALAPPDATA%/UserBotRubUP/data).
+Если задан USERBOT_DATA_DIR, мастер использует его вне Git. Одновременно работает один процесс на каталог.
+Мастер сам не переносит сессию на хост. Останови оба процесса; только при закрытом файловом доступе
+перенеси НОВЫЕ session_<твой ID>.session и owner_app_<твой ID>.json в постоянный data сервера.
+Если одноимённые файлы уже есть — не перезаписывай, сначала попробуй «Войти · моя сессия».
+Не заменяй users.json или весь data. После переноса запусти сервер и нажми «Войти» из подключаемого
+аккаунта; не запускай эту же копию сессии одновременно на ПК. Без приватной загрузки используй
+режим «Регистрация» через Secrets; одно лишь изменение кода в GitHub не передаёт авторизацию.
+
+BOT_TOKEN: только секрет хостинга. TG_API_ID и TG_API_HASH: пара для собственных новых сессий.
+RUBUP_ACCOUNT_IDS разрешает автоответы и отправку отчётов RubUP с перечисленных ID.
+Для регистрации СВОЕЙ сессии это поле не нужно: код запрашивается только по собственной
+карточке контакта из личного чата. Успешный вход не включает RubUP и не добавляет ID в список.
+Несекретные ID для отправки RubUP также можно задать в _RUBUP_LOCAL_ACCOUNT_IDS.
+Для старых сессий поддерживаются /app/data/users.json и session_<ID>.session. Не удаляй data.
+USERBOT_DATA_DIR: постоянный каталог. По умолчанию существующий /app/data или data рядом с main.py.
+ADMIN_TG_ID: числовой ID администратора. REQUIRED_CHANNEL: по умолчанию @userbotcbet; пусто — без проверки.
+Доверенные системные файлы рядом с main.py: autoreply, timenick, cryptobio. Чтобы сузить
+список/отключить все, задай USERBOT_SYSTEM_MODULES (через запятую/пустая строка).
+Для старого data/ИМЯ.py нужен отдельный список USERBOT_TRUST_DATA_MODULES. Добавляй имя
+только после проверки того файла. Из каталога пользовательских загрузок код не исполняется.
+Оплата Stars по умолчанию отключена; USERBOT_ENABLE_STARS=1 включает покупку Pro.
+
+Эта сборка не принимает коды, пароли, токены сторонних ботов или программы в чате.
+Зеркала, ScreenLock, OSINT, удалённый поиск в чужих ботах и загрузка .py из чата не входят.
+"""
+
+import argparse
+import asyncio
+from contextlib import contextmanager
+from datetime import datetime, timezone
+import getpass
+import importlib.util
+import inspect
 import json
 import logging
-import random
-import asyncio
-import importlib.util
-import sys
+import os
+from pathlib import Path
+import re
+import secrets
+import random as _random
+import string as _string
 import shutil
-import zipfile
-import io
-from datetime import datetime, timezone, timedelta
-import aiohttp
-
-from telethon import TelegramClient
-from telethon.errors import (
-    SessionPasswordNeededError,
-    PhoneCodeInvalidError,
-    PhoneCodeExpiredError,
-    PhoneNumberInvalidError,
-    FloodWaitError,
-)
-from telethon.tl.functions.account import UpdateProfileRequest
-from telethon.tl.functions.messages import GetBotCallbackAnswerRequest
+import sqlite3
+import sys
+import tempfile
+import time
+import warnings
+from telegram.warnings import PTBUserWarning
 
 from telegram import (
-    Update,
-    InlineKeyboardButton,
-    InlineKeyboardMarkup,
+    InlineKeyboardButton as B,
+    InlineKeyboardMarkup as KB,
     LabeledPrice,
     InputMediaPhoto,
+    KeyboardButton,
+    ReplyKeyboardMarkup,
+    ReplyKeyboardRemove,
 )
+from telegram.error import BadRequest, TelegramError
 from telegram.ext import (
     ApplicationBuilder,
-    CommandHandler,
+    Updater,
+    ExtBot,
     CallbackQueryHandler,
+    CommandHandler,
+    ConversationHandler,
     MessageHandler,
     PreCheckoutQueryHandler,
-    ContextTypes,
-    ConversationHandler,
     filters,
 )
-from telegram.constants import ParseMode
+from telethon import TelegramClient, errors, functions, types as tg_types
 
-BOT_TOKEN = os.environ.get("BOT_TOKEN", "ТВОЙ_ТОКЕН_БОТА")
-ADMIN_PASSWORD = "uretracoin"
-ADMIN_TG_ID = "1837883882"
-CHANNEL_ID = "@userbotcbet"
-CHANNEL_URL = "https://t.me/userbotcbet"
-MAX_MIRRORS = 10
-CHANNEL_USERNAME = "userbotcbet"
-
-BASE_DIR = "/app"
-DATA_DIR = os.path.join(BASE_DIR, "data")
-MODULES_DIR = os.path.join(DATA_DIR, "modules")
-IMAGES_DIR = os.path.join(BASE_DIR, "images")
-LOG_FILE = os.path.join(BASE_DIR, "bot.log")
-
-USERS_FILE = os.path.join(DATA_DIR, "users.json")
-SUBS_FILE = os.path.join(DATA_DIR, "subscriptions.json")
-PROMO_FILE = os.path.join(DATA_DIR, "promocodes.json")
-
-IMAGES_DATA_DIR = os.path.join(DATA_DIR, "images")
-PHOTO_AUTH = os.path.join(IMAGES_DATA_DIR, "auth.jpg")
-PHOTO_MODULES = os.path.join(IMAGES_DATA_DIR, "modules.jpg")
-PHOTO_SONYA_SAD = os.path.join(IMAGES_DATA_DIR, "sonya_sad.jpg")
-PHOTO_MENU = os.path.join(IMAGES_DATA_DIR, "menu.jpg")
-
-PHOTO_IDS_FILE = os.path.join(DATA_DIR, "photo_ids.json")
-MIRRORS_FILE = os.path.join(DATA_DIR, "mirrors.json")
-SO2_FILE = os.path.join(DATA_DIR, "so2_users.json")
-REFERRALS_FILE = os.path.join(DATA_DIR, "referrals.json")
-STOCK_MODULES_DIR = os.path.join(DATA_DIR, "stock_modules")
-
-logging.basicConfig(
-    format="%(asctime)s | %(levelname)-8s | %(message)s",
-    level=logging.INFO,
-    handlers=[
-        logging.FileHandler(LOG_FILE, encoding="utf-8"),
-        logging.StreamHandler(),
-    ],
+BASE_DIR = Path(__file__).resolve().parent
+DATA_DIR = (
+    Path(
+        os.environ.get("USERBOT_DATA_DIR")
+        or (Path("/app/data") if Path("/app/data").is_dir() else BASE_DIR / "data")
+    )
+    .expanduser()
+    .resolve()
 )
-logger = logging.getLogger(__name__)
-
-_file_lock = asyncio.Lock()
-
-USER_BOTS: dict = {}
-LOADED_MODULES: dict = {}
-MIRROR_APPS: dict = {}
-UNPARSER_SESSIONS: dict = {}
-OSINT_SESSIONS: dict = {}
+USERS_FILE = DATA_DIR / "users.json"
+# Не вписывай токен, API hash, номер или коды в этот файл. Пустой список не включает отправку.
+_RUBUP_LOCAL_ACCOUNT_IDS = ""
+LOG = logging.getLogger("userbot")
+VERSION = "2.3"
+MENU = "MENU"
+ROOT_MODULES = frozenset(("autoreply", "timenick", "cryptobio"))
 
 
-def _normalize_phone(raw: str) -> str:
-    cleaned = re.sub(r"[()\-\s]", "", (raw or "").strip())
-    if not cleaned.startswith("+") and cleaned.isdigit():
-        cleaned = "+" + cleaned
-    return cleaned
+class PrivateFormatter(logging.Formatter):
+    def format(self, record):
+        text = super().format(record)
+        return re.sub(
+            r"(?i)(?:bot)?\d{5,16}(?::|%3a)[a-z0-9_-]{20,}",
+            "[BOT_TOKEN_HIDDEN]",
+            text,
+        )
 
 
-def _is_valid_phone(phone: str) -> bool:
-    return bool(re.fullmatch(r"\+[1-9][0-9]{6,14}", phone))
+def configure_logging():
+    handler = logging.StreamHandler()
+    handler.setFormatter(PrivateFormatter("%(asctime)s | %(levelname)s | %(message)s"))
+    logging.basicConfig(handlers=[handler], level=logging.INFO, force=True)
+    for name in ("httpx", "httpcore", "telegram.request", "telethon"):
+        logging.getLogger(name).setLevel(logging.WARNING)
 
 
-async def _disconnect_auth_client(context: ContextTypes.DEFAULT_TYPE):
-    client = context.user_data.pop("client", None)
-    context.user_data.pop("phone_code_hash", None)
-    context.user_data.pop("pin_entered", None)
-    if client is not None:
-        try:
-            if client.is_connected():
-                await client.disconnect()
-        except Exception:
-            pass
+def valid_id(value):
+    s = str(value).strip()
+    if not re.fullmatch(r"[1-9][0-9]{0,17}", s):
+        raise ValueError("Нужен числовой Telegram ID, не номер телефона.")
+    return int(s)
 
 
-def load_json(path: str) -> dict:
-    if os.path.exists(path):
-        try:
-            with open(path, "r", encoding="utf-8") as f:
-                return json.load(f)
-        except Exception as e:
-            logger.error(f"Ошибка чтения {path}: {e}")
-    return {}
+def configured_ids():
+    raw = os.environ.get("RUBUP_ACCOUNT_IDS", _RUBUP_LOCAL_ACCOUNT_IDS)
+    return {
+        int(x.strip())
+        for x in raw.split(",")
+        if re.fullmatch(r"[1-9][0-9]{0,17}", x.strip())
+    }
 
 
-def save_json(path: str, data: dict):
+def read_dict(path, missing=None):
     try:
-        os.makedirs(os.path.dirname(path), exist_ok=True)
-        with open(path, "w", encoding="utf-8") as f:
-            json.dump(data, f, indent=2, ensure_ascii=False)
-    except Exception as e:
-        logger.error(f"Ошибка записи {path}: {e}")
+        with Path(path).open(encoding="utf-8-sig") as f:
+            v = json.load(f)
+    except FileNotFoundError:
+        return dict(missing or {})
+    if not isinstance(v, dict):
+        raise ValueError("Некорректный формат JSON. Исходный файл не изменён.")
+    return v
 
 
-def init_system():
-    os.makedirs(DATA_DIR, exist_ok=True)
-    os.makedirs(MODULES_DIR, exist_ok=True)
-    os.makedirs(IMAGES_DIR, exist_ok=True)
-    os.makedirs(IMAGES_DATA_DIR, exist_ok=True)
-    if not os.path.exists(USERS_FILE):
-        save_json(USERS_FILE, {})
-    if not os.path.exists(SUBS_FILE):
-        save_json(SUBS_FILE, {})
-    if not os.path.exists(PROMO_FILE):
-        save_json(PROMO_FILE, {
-            "PRO-1KEP": {"plan": "pro", "days": 30, "max_uses": 1, "used_by": []},
-            "PRO-2UE9": {"plan": "pro", "days": 30, "max_uses": 1, "used_by": []},
-            "PRO-58WV": {"plan": "pro", "days": 30, "max_uses": 1, "used_by": []},
-            "PRO-9A2X": {"plan": "pro", "days": 30, "max_uses": 1, "used_by": []},
-            "PRO-9G4Z": {"plan": "pro", "days": 30, "max_uses": 1, "used_by": []},
-            "PRO-D8Z8": {"plan": "pro", "days": 30, "max_uses": 1, "used_by": []},
-            "PRO-EBCO": {"plan": "pro", "days": 30, "max_uses": 1, "used_by": []},
-            "PRO-EHND": {"plan": "pro", "days": 30, "max_uses": 1, "used_by": []},
-            "PRO-F8SK": {"plan": "pro", "days": 30, "max_uses": 1, "used_by": []},
-            "PRO-G4MX": {"plan": "pro", "days": 30, "max_uses": 1, "used_by": []},
-            "PRO-H2HN": {"plan": "pro", "days": 30, "max_uses": 1, "used_by": []},
-            "PRO-HH81": {"plan": "pro", "days": 30, "max_uses": 1, "used_by": []},
-            "PRO-I3SH": {"plan": "pro", "days": 30, "max_uses": 1, "used_by": []},
-            "PRO-I9QR": {"plan": "pro", "days": 30, "max_uses": 1, "used_by": []},
-            "PRO-KC6G": {"plan": "pro", "days": 30, "max_uses": 1, "used_by": []},
-            "PRO-L007": {"plan": "pro", "days": 30, "max_uses": 10, "used_by": []},
-            "PRO-LAZW": {"plan": "pro", "days": 30, "max_uses": 10, "used_by": []},
-            "PRO-TT0O": {"plan": "pro", "days": 30, "max_uses": 10, "used_by": []},
-            "PRO-WAME": {"plan": "pro", "days": 30, "max_uses": 10, "used_by": []},
-            "PRO-X4ND": {"plan": "pro", "days": 30, "max_uses": 10, "used_by": []},
-        })
-    if not os.path.exists(PHOTO_IDS_FILE):
-        save_json(PHOTO_IDS_FILE, {})
-    if not os.path.exists(MIRRORS_FILE):
-        save_json(MIRRORS_FILE, {})
-    if not os.path.exists(SO2_FILE):
-        old_file = os.path.join(DATA_DIR, "so2_accounts.json")
-        if os.path.exists(old_file):
-            shutil.copy(old_file, SO2_FILE)
+def save_dict(path, obj):
+    p = Path(path)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    tmp = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            "w", encoding="utf-8", dir=str(p.parent), prefix=".save-", delete=False
+        ) as f:
+            tmp = f.name
+            json.dump(obj, f, ensure_ascii=False, indent=2, allow_nan=False)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, p)
+    finally:
+        if tmp and os.path.exists(tmp):
+            os.unlink(tmp)
+
+
+@contextmanager
+def process_lease():
+    """One process on this data volume; OS releases the advisory lock on exit. Never unlink an in-use lock."""
+    DATA_DIR.mkdir(parents=True, mode=0o700, exist_ok=True)
+    fp = (DATA_DIR / ".userbot-manager.lock").open("a+b")
+    try:
+        if os.name == "nt":
+            import msvcrt
+
+            fp.seek(0, 2)
+            if not fp.tell():
+                fp.write(b"0")
+                fp.flush()
+            fp.seek(0)
+            msvcrt.locking(fp.fileno(), msvcrt.LK_NBLCK, 1)
         else:
-            save_json(SO2_FILE, {})
-    if not os.path.exists(REFERRALS_FILE):
-        save_json(REFERRALS_FILE, {})
-    os.makedirs(STOCK_MODULES_DIR, exist_ok=True)
+            import fcntl
+
+            fcntl.flock(fp.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        fp.close()
+        raise RuntimeError(
+            "Этот каталог уже использует другой процесс или нет прав на блокировку. Останови панель перед входом в этот каталог."
+        ) from None
+    try:
+        yield
+    finally:
+        fp.close()
 
 
-def is_user_authorized(tg_id: str) -> bool:
-    users = load_json(USERS_FILE)
-    session_file = os.path.join(DATA_DIR, f"session_{tg_id}.session")
-    return (
-        tg_id in users
-        and users[tg_id].get("authenticated", False)
-        and os.path.exists(session_file)
+def account_row(uid):
+    item = read_dict(USERS_FILE).get(str(valid_id(uid)), {})
+    return item if isinstance(item, dict) else {}
+
+
+def api_pair(api, secret):
+    a = str(api or "").strip()
+    h = str(secret or "").strip()
+    if (
+        re.fullmatch(r"[0-9]{1,10}", a)
+        and 0 < int(a) < 2**31
+        and re.fullmatch(r"[0-9a-fA-F]{32}", h)
+    ):
+        return int(a), h
+    return None
+
+
+def credentials(info, *, uid=None):
+    # Never combine half of one application pair with half of another.
+    local = read_local_app(uid) if uid is not None else {}
+    for api, h in (
+        (local.get("api_id"), local.get("api_hash")),
+        (info.get("api_id"), info.get("api_hash")),
+        (os.environ.get("TG_API_ID"), os.environ.get("TG_API_HASH")),
+    ):
+        pair = api_pair(api, h)
+        if pair:
+            return pair
+    raise ValueError(
+        "Не задана действительная пара TG_API_ID и TG_API_HASH в секретах хостинга."
     )
 
 
-def _load_sys_module(name: str, client, tg_id: str):
-    src = os.path.join(DATA_DIR, f"{name}.py")
-    if not os.path.exists(src):
-        src = os.path.join(BASE_DIR, f"{name}.py")
-    if not os.path.exists(src):
-        logger.warning(f"Системный модуль {name}.py не найден")
-        return
+def private_owner(update):
+    u, c = update.effective_user, update.effective_chat
+    return bool(u and c and not u.is_bot and c.type == "private" and c.id == u.id)
+
+
+def wallet_path(uid):
+    return DATA_DIR / f"sub_{valid_id(uid)}.json"
+
+
+def sys_cfg_path(name, uid):
+    if name not in ROOT_MODULES:
+        raise ValueError("Неизвестный системный модуль.")
+    return DATA_DIR / f"{name}_{valid_id(uid)}.json"
+
+
+def optional_system_module(name, uid):
+    # Only three fixed filenames, from operator-owned locations. No paths, URLs or chat uploads.
+    uid = valid_id(uid)
+    enabled = {
+        x.strip()
+        for x in os.environ.get(
+            "USERBOT_SYSTEM_MODULES", "autoreply,timenick,cryptobio"
+        ).split(",")
+    }
+    if name not in ROOT_MODULES or name not in enabled:
+        return None
+    p = BASE_DIR / (name + ".py")
+    if not p.is_file() and name in {
+        x.strip() for x in os.environ.get("USERBOT_TRUST_DATA_MODULES", "").split(",")
+    }:
+        p = DATA_DIR / (name + ".py")
+    if p.is_symlink() or not p.is_file():
+        return None
+    key = f"_owner_extension_{uid}_{name}"
+    spec = importlib.util.spec_from_file_location(key, p)
+    if not spec or not spec.loader:
+        return None
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[key] = module
     try:
-        mod_key = f"{name}_{tg_id}"
-        spec = importlib.util.spec_from_file_location(mod_key, src)
-        module = importlib.util.module_from_spec(spec)
-        sys.modules[mod_key] = module
         spec.loader.exec_module(module)
-        if hasattr(module, "init_telethon"):
-            module.init_telethon(client)
-        logger.info(f"Системный модуль {name} загружен для {tg_id}")
-    except Exception as e:
-        logger.error(f"Ошибка загрузки {name} для {tg_id}: {e}")
+    except BaseException:
+        sys.modules.pop(key, None)
+        raise
+    return module
 
 
-def load_user_modules(client: TelegramClient, tg_id: str):
-    user_dir = os.path.join(MODULES_DIR, f"user_{tg_id}")
-    LOADED_MODULES.setdefault(tg_id, [])
-    _load_sys_module("autoreply", client, tg_id)
-    _load_sys_module("timenick", client, tg_id)
-    _load_sys_module("cryptobio", client, tg_id)
-    if not os.path.exists(user_dir):
-        return
-    for file in os.listdir(user_dir):
-        if not file.endswith(".py"):
-            continue
-        mod_name = file[:-3]
-        module_path = os.path.join(user_dir, file)
+def session_path(uid):
+    return DATA_DIR / f"session_{valid_id(uid)}.session"
+
+
+class SessionPool:
+    def __init__(self):
+        self.clients = {}
+        self.reasons = {}
+        self.state = {}
+        self.watchers = {}
+        self.locks = {}
+        self.extras = {}
+        self.bootstrap = None
+        self.sweeper = None
+        self.closing = False
+
+    def active(self, uid):
+        client = self.clients.get(int(uid))
+        return bool(client and client.is_connected())
+
+    def why(self, uid):
+        return self.reasons.get(int(uid), "Сессия не подключена.")
+
+    async def _disconnect(self, client, uid, extra=None):
+        # Stop operator-provided loops before closing the MTProto connection.
+        for name, mod in (extra or {}).items():
+            stop = (
+                getattr(mod, "stop_loop", None)
+                if name == "cryptobio"
+                else (
+                    getattr(client, "_timenick_stop", None)
+                    if name == "timenick"
+                    else None
+                )
+            )
+            if callable(stop):
+                try:
+                    result = stop(str(uid))
+                    if inspect.isawaitable(result):
+                        await asyncio.wait_for(result, timeout=8)
+                except Exception as e:
+                    LOG.warning("Остановка дополнения: %s", type(e).__name__)
+        tasks = list(getattr(client, "_controller_extra_tasks", {}).values())
+        for task in tasks:
+            task.cancel()
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
+        runner = getattr(client, "_rubup_engine_v2", None)
+        worker = getattr(runner, "worker", None)
+        if worker:
+            worker.cancel()
+            await asyncio.gather(worker, return_exceptions=True)
+        await disconnect_safely(client)
+        for name, mod in (extra or {}).items():
+            key = f"_owner_extension_{uid}_{name}"
+            if sys.modules.get(key) is mod:
+                sys.modules.pop(key, None)
+
+    async def _remove(self, uid, reason):
+        client = self.clients.pop(uid, None)
+        watch = self.watchers.pop(uid, None)
+        extra = self.extras.pop(uid, {})
+        self.reasons[uid] = reason
+        if watch and watch is not asyncio.current_task():
+            watch.cancel()
+            await asyncio.gather(watch, return_exceptions=True)
+        if client:
+            await self._disconnect(client, uid, extra)
+
+    async def stop_one(self, uid):
+        uid = valid_id(uid)
+        async with self.locks.setdefault(uid, asyncio.Lock()):
+            await self._remove(
+                uid,
+                "Отключено. Сессия сохранена; для подключения нажми «Войти · моя сессия».",
+            )
+
+    async def _watch(self, uid, client):
         try:
-            spec = importlib.util.spec_from_file_location(mod_name, module_path)
-            module = importlib.util.module_from_spec(spec)
-            sys.modules[mod_name] = module
-            spec.loader.exec_module(module)
-            if hasattr(module, "init_telethon"):
-                module.init_telethon(client)
-            if mod_name not in LOADED_MODULES[tg_id]:
-                LOADED_MODULES[tg_id].append(mod_name)
-            logger.info(f"Модуль {file} загружен для {tg_id}")
+            await asyncio.shield(client.disconnected)
+        except asyncio.CancelledError:
+            raise
         except Exception as e:
-            logger.error(f"Ошибка загрузки модуля {file} для {tg_id}: {e}")
+            LOG.warning("Сигнал отключения: %s", type(e).__name__)
+        async with self.locks[uid]:
+            if self.clients.get(uid) is client:
+                await self._remove(uid, "Связь потеряна. Нажми «Войти · моя сессия».")
+
+    async def ensure(self, uid, *, resume=False):
+        uid = valid_id(uid)
+        async with self.locks.setdefault(uid, asyncio.Lock()):
+            if self.closing:
+                return False
+            if self.active(uid):
+                return True
+            if uid in self.clients:
+                await self._remove(uid, "Переподключение.")
+            self.state[uid] = "unavailable"
+            info = account_row(uid)
+            if info.get("controller_paused") and not resume:
+                self.state[uid] = "paused"
+                self.reasons[uid] = (
+                    "Остановлено владельцем. Для запуска нажми «Войти · моя сессия»."
+                )
+                return False
+            p = session_path(uid)
+            if not p.is_file() or p.is_symlink():
+                self.reasons[uid] = (
+                    "Файл сессии отсутствует или недопустим. Порядок привязки — в разделе «Как подключить»."
+                )
+                return False
+            client = None
+            attached = {}
+            registered = False
+            try:
+                api, secret = credentials(info, uid=uid)
+                client = live_client(p, api, secret)
+                await asyncio.wait_for(client.connect(), timeout=20)
+                # is_user_authorized() can translate unrelated RPC errors into False. Only an explicit 401
+                # permits replacing an expired session, never a timeout, database lock or other failure.
+                try:
+                    await asyncio.wait_for(
+                        client(functions.updates.GetStateRequest()), timeout=16
+                    )
+                except errors.UnauthorizedError:
+                    self.state[uid] = "unauthorized"
+                    self.reasons[uid] = "Сессия не авторизована. Файл не удалён."
+                    return False
+                me = await asyncio.wait_for(client.get_me(), timeout=16)
+                if not me or me.bot or me.id != uid:
+                    self.reasons[uid] = (
+                        "Владелец сессии не совпадает с ID в панели. Доступ закрыт."
+                    )
+                    return False
+                # Only an existing local file, a successful MTProto check and an exact
+                # Telegram user ID match can restore a session. Never look it up by phone.
+                if info.get("authenticated") is not True:
+                    register_link(uid, me)
+                for name in sorted(ROOT_MODULES):
+                    try:
+                        if not system_entitled(uid, name):
+                            continue
+                        mod = optional_system_module(name, uid)
+                        if not mod:
+                            continue
+                        attached[name] = (
+                            mod  # the same instance is used for init, start and stop
+                        )
+                        init = getattr(mod, "init_telethon", None)
+                        if callable(init):
+                            awaitable = init(client)
+                            if inspect.isawaitable(awaitable):
+                                await asyncio.wait_for(awaitable, timeout=10)
+                        elif not (
+                            name == "cryptobio"
+                            and callable(getattr(mod, "start_loop", None))
+                            and callable(getattr(mod, "stop_loop", None))
+                        ):
+                            attached.pop(name, None)
+                            sys.modules.pop(f"_owner_extension_{uid}_{name}", None)
+                    except Exception as e:
+                        # init may already have registered event handlers: do not run a partially initialized client.
+                        LOG.warning(
+                            "Начатая загрузка модуля отменена; отключи неправильно работающий модуль в USERBOT_SYSTEM_MODULES."
+                        )
+                        self.reasons[uid] = (
+                            "Не удалось инициализировать доверенный системный модуль "
+                            + name
+                            + ". Файл сессии не удалён."
+                        )
+                        LOG.warning(
+                            "Системный модуль %s не подключён: %s",
+                            name,
+                            type(e).__name__,
+                        )
+                        return False
+                RUBUP_ATTACH(client, uid, DATA_DIR)
+                if self.closing:
+                    return False
+                self.clients[uid] = client
+                self.extras[uid] = attached
+                self.watchers[uid] = asyncio.create_task(
+                    self._watch(uid, client), name="account-connection"
+                )
+                self.reasons[uid] = "Активен"
+                self.state[uid] = "active"
+                registered = True
+                for name in ("timenick", "cryptobio"):
+                    if name in attached and syscfg(name, uid).get("enabled"):
+                        try:
+                            await reload_optional(uid, name, syscfg(name, uid))
+                        except Exception as e:
+                            LOG.warning(
+                                "Модуль %s не запущен: %s", name, type(e).__name__
+                            )
+                return True
+            except LinkProblem as e:
+                self.reasons[uid] = str(e)
+            except ValueError as e:
+                self.reasons[uid] = (
+                    "Не удалось открыть сессию: проверь настройки TG_API_ID/TG_API_HASH. Файл не удалён."
+                )
+                LOG.warning("Настройки сессии: %s", type(e).__name__)
+            except errors.FloodWaitError as e:
+                self.reasons[uid] = (
+                    f"Telegram просит подождать {e.seconds} с. Не повторяй запрос раньше."
+                )
+            except (OSError, sqlite3.Error, errors.RPCError, asyncio.TimeoutError) as e:
+                self.reasons[uid] = (
+                    "Не удалось подключиться ("
+                    + type(e).__name__
+                    + "). Файл сессии сохранён."
+                )
+            finally:
+                if client is not None and not registered:
+                    await self._disconnect(client, uid, attached)
+            return False
+
+    async def boot(self):
+        old = read_dict(USERS_FILE)
+        # Previously recorded, successfully linked owners work with an empty RubUP list.
+        # Compatibility only: v2.1 also allowed an operator-listed orphan session file.
+        # Verify it once and restore its owner record; never resume an explicitly paused/logged-out entry.
+        orphan_hints = {
+            uid
+            for uid in configured_ids()
+            if str(uid) not in old and session_path(uid).is_file()
+        }
+        ids = orphan_hints | {
+            int(k)
+            for k, v in old.items()
+            if re.fullmatch(r"[1-9][0-9]{0,17}", k)
+            and isinstance(v, dict)
+            and v.get("authenticated") is True
+        }
+        gate = asyncio.Semaphore(3)
+
+        async def one(uid):
+            async with gate:
+                try:
+                    await self.ensure(uid)
+                except Exception as e:
+                    LOG.warning(
+                        "Не удалось поднять учётную запись: %s", type(e).__name__
+                    )
+
+        # Only previously linked sessions; never generate a new empty session merely by scanning users.
+        await asyncio.gather(
+            *(
+                one(uid)
+                for uid in ids
+                if session_path(uid).is_file()
+                and not account_row(uid).get("controller_paused")
+                and not load_pair(uid)
+            )
+        )
+
+    async def close(self):
+        self.closing = True
+        if self.sweeper:
+            self.sweeper.cancel()
+            await asyncio.gather(self.sweeper, return_exceptions=True)
+            self.sweeper = None
+        if self.bootstrap:
+            if not self.bootstrap.done():
+                self.bootstrap.cancel()
+            await asyncio.gather(self.bootstrap, return_exceptions=True)
+            self.bootstrap = None
+        await asyncio.gather(*(self.stop_one(uid) for uid in list(self.clients)))
 
 
-async def start_user_bot(tg_id: str, api_id: int, api_hash: str) -> bool:
-    if tg_id in USER_BOTS:
-        try:
-            await USER_BOTS[tg_id].disconnect()
-        except Exception:
-            pass
-    session_path = os.path.join(DATA_DIR, f"session_{tg_id}")
-    client = TelegramClient(session_path, api_id, api_hash)
-    await client.connect()
-    if await client.is_user_authorized():
-        USER_BOTS[tg_id] = client
-        load_user_modules(client, tg_id)
-        logger.info(f"Юзербот для {tg_id} запущен, модули загружены.")
-        asyncio.create_task(_run_client(tg_id, client))
-        return True
-    else:
-        try:
-            await client.disconnect()
-        except Exception:
-            pass
-        logger.warning(f"Сессия {tg_id} найдена, но авторизация не пройдена.")
+POOL = SessionPool()
+
+
+def is_user_authorized(tg_id):
+    try:
+        return POOL.active(valid_id(tg_id))
+    except ValueError:
         return False
 
 
-async def _run_client(tg_id: str, client):
-    try:
-        logger.info(f"Запуск event loop для юзербота {tg_id}")
-        await client.run_until_disconnected()
-    except Exception as e:
-        logger.warning(f"Юзербот {tg_id} отключился: {e}")
-    finally:
-        if tg_id in USER_BOTS and USER_BOTS[tg_id] is client:
-            del USER_BOTS[tg_id]
-            logger.info(f"Юзербот {tg_id} удалён из кэша")
+DELIVERY_HELP = {
+    "SentCodeTypeApp": "Посмотри служебный чат Telegram именно в этом аккаунте на уже авторизованном устройстве.",
+    "SentCodeTypeSms": "Проверь SMS на SIM-карте этого аккаунта. Выбор SMS не подтверждает доставку оператором.",
+    "SentCodeTypeSmsWord": "Telegram выбрал слово из SMS, не обязательно цифры.",
+    "SentCodeTypeSmsPhrase": "Telegram выбрал фразу из SMS, не обязательно цифры.",
+    "SentCodeTypeEmailCode": "Telegram выбрал код на привязанной почте.",
+    "SentCodeTypeCall": "Telegram выбрал телефонный звонок.",
+    "SentCodeTypeMissedCall": "Telegram выбрал проверку пропущенным звонком.",
+}
 
 
-async def auto_run_existing_bots():
-    users = load_json(USERS_FILE)
-    for tg_id, info in users.items():
-        session_file = os.path.join(DATA_DIR, f"session_{tg_id}.session")
-        if not info.get("authenticated") or not os.path.exists(session_file):
-            continue
-        if not info.get("api_id") or not info.get("api_hash"):
-            continue
+class LinkProblem(Exception):
+    pass
+
+
+def valid_nickname(value):
+    if isinstance(value, str):
+        name = value.strip()
+        if (
+            1 <= len(name) <= 50
+            and any(c.isalpha() for c in name)
+            and all(c.isalnum() or c in " @._-" for c in name)
+            and not re.fullmatch(r"[A-Fa-f0-9]{32}", name)
+        ):
+            return name
+    raise LinkProblem(
+        "Введи ник до 50 символов: хотя бы одна буква; можно цифры, пробел, @, точку, дефис и подчёркивание. Не вводи телефон, код или пароль."
+    )
+
+
+async def submit_owner_code(client, phone, channel, challenge, value):
+    # Email login codes use a different TL field in Telethon 1.36; an SMS word is still a phone_code.
+    if channel == "SentCodeTypeEmailCode":
+        request = functions.auth.SignInRequest(
+            iso_phone(phone)[1:],
+            challenge,
+            email_verification=tg_types.EmailVerificationCode(value),
+        )
+        auth = await client(request)
+        if isinstance(auth, tg_types.auth.AuthorizationSignUpRequired):
+            raise errors.PhoneNumberUnoccupiedError(request=request)
+        if not isinstance(auth, tg_types.auth.Authorization):
+            raise LinkProblem(
+                "Telegram не подтвердил вход по почте. Сессия не привязана."
+            )
+        # The caller separately obtains get_me() from Telegram and checks its ID.
+        return auth.user
+    return await client.sign_in(phone=phone, code=value, phone_code_hash=challenge)
+
+
+async def establish_owner_session(client, uid, phone, read_secret, say=print):
+    """Exactly one challenge on this client. Only called by the local TTY command, never from a chat."""
+    sent = await asyncio.wait_for(client.send_code_request(phone), timeout=45)
+    if not await client.is_user_authorized():
+        channel = type(getattr(sent, "type", None)).__name__
+        say("Способ доставки, выбранный Telegram: " + channel)
+        if channel not in DELIVERY_HELP or not getattr(sent, "phone_code_hash", None):
+            raise LinkProblem(
+                "Для этого способа используй инструкции официального приложения Telegram. Запрос не повторялся."
+            )
+        say(DELIVERY_HELP[channel])
+        challenge = sent.phone_code_hash
+        for attempt in range(2):
+            code = read_secret(
+                "Код именно текущего запроса (ввод скрыт, Enter — отмена): "
+            ).strip()
+            if not code:
+                raise LinkProblem("Вход отменён. Предыдущая сессия не изменена.")
+            try:
+                await asyncio.wait_for(
+                    submit_owner_code(client, phone, channel, challenge, code),
+                    timeout=35,
+                )
+                break
+            except (errors.PhoneCodeInvalidError, errors.CodeInvalidError):
+                if attempt:
+                    raise LinkProblem(
+                        "Telegram отклонил код. Новый код автоматически не запрашивался."
+                    ) from None
+                say(
+                    "Telegram отклонил введённое значение. Можно один раз повторить ввод для того же запроса, не запрашивая новое SMS."
+                )
+            except errors.SessionPasswordNeededError:
+                pw = read_secret("Пароль 2FA этого аккаунта (ввод скрыт): ")
+                if not pw:
+                    raise LinkProblem("Вход отменён.")
+                await asyncio.wait_for(client.sign_in(password=pw), timeout=35)
+                break
+    me = await asyncio.wait_for(client.get_me(), timeout=20)
+    if not me or me.bot or me.id != uid:
+        # This is a fresh temporary authorization, never an existing owner's saved session.
         try:
-            logger.info(f"Автозапуск юзербота {tg_id}")
-            await start_user_bot(tg_id, int(info["api_id"]), info["api_hash"])
-        except Exception as e:
-            logger.error(f"Не удалось поднять юзербота {tg_id}: {e}")
+            await client.log_out()
+        except Exception:
+            pass
+        raise LinkProblem(
+            "ID вошедшего аккаунта не совпадает с ожидаемым. Привязка не выполнена."
+        )
+    return me
+
+
+def register_link(uid, me, *, nickname=None):
+    uid = valid_id(uid)
+    if not me or getattr(me, "bot", True) or me.id != uid:
+        raise LinkProblem("Не подтверждён владелец сессии. Имя и профиль не сохранены.")
+    if nickname is not None:
+        nickname = valid_nickname(nickname)
+    users = read_dict(USERS_FILE)
+    entry = users.get(str(uid), {})
+    entry = entry.copy() if isinstance(entry, dict) else {}
+    entry.update(authenticated=True, controller_paused=False)
+    if nickname is not None:
+        entry["nick"] = nickname
+    elif not entry.get("nick"):
+        label = read_local_app(uid).get("nick")
+        entry["nick"] = (
+            valid_nickname(label)
+            if label is not None
+            else (getattr(me, "first_name", None) or str(uid))
+        )
+    users[str(uid)] = entry
+    p = wallet_path(uid)
+    new_wallet = not p.exists()
+    if new_wallet:
+        save_dict(
+            p,
+            {
+                "plan": "trial",
+                "expires": time.time() + 5 * 86400,
+                "chosen_sys": [],
+                "chosen_mods": [],
+            },
+        )
+    try:
+        save_dict(USERS_FILE, users)
+    except BaseException:
+        if new_wallet:
+            p.unlink(missing_ok=True)
+        raise
+
+
+async def private_login():
+    if not sys.stdin.isatty() or not sys.stderr.isatty():
+        raise LinkProblem(
+            "--login доступен только в приватном интерактивном терминале владельца. Не вводи данные в Telegram или в логи хостинга."
+        )
+    print(
+        "Привязка своего аккаунта. Сервис должен быть остановлен; работай с тем же постоянным каталогом data. Секреты в чат не вводятся."
+    )
+    uid = valid_id(input("Твой числовой Telegram ID из /start: ").strip())
+    if load_pair(uid):
+        raise LinkProblem("Сначала заверши или отмени активную попытку в боте.")
+    if cooldown(uid):
+        raise LinkProblem(f"Дождись конца паузы: ещё {cooldown(uid)} с.")
+    api, secret = require_pair_api(uid)
+    target = session_path(uid)
+    if target.is_symlink():
+        raise LinkProblem("Символическая ссылка вместо сессии не допускается.")
+    if target.exists():
+        old = live_client(target, api, secret)
+        try:
+            await asyncio.wait_for(old.connect(), timeout=20)
+            try:
+                await asyncio.wait_for(
+                    old(functions.updates.GetStateRequest()), timeout=20
+                )
+            except errors.UnauthorizedError:
+                pass
+            else:
+                me = await asyncio.wait_for(old.get_me(), timeout=20)
+                if not me or me.bot or me.id != uid:
+                    raise LinkProblem(
+                        "Существующая сессия принадлежит другому ID; файл не изменён."
+                    )
+                register_link(uid, me)
+                print("Существующая сессия уже авторизована; новый код не нужен.")
+                return
+        finally:
+            await disconnect_safely(old, strict=True)
+    with tempfile.TemporaryDirectory(prefix=".private-link-", dir=DATA_DIR) as temp:
+        newpath = Path(temp) / "local.session"
+        client = live_client(newpath, api, secret)
+        try:
+            await asyncio.wait_for(client.connect(), timeout=20)
+            phone = getpass.getpass(
+                "Свой номер в международном формате (ввод скрыт): "
+            ).strip()
+            if not re.fullmatch(r"\+[1-9][0-9]{6,14}", phone):
+                raise LinkProblem(
+                    "Используй международный формат: плюс и цифры, без национального начального нуля."
+                )
+            reserve_new_request(uid)
+            put_cooldown(uid, 75)
+            try:
+                me = await establish_owner_session(client, uid, phone, getpass.getpass)
+            except errors.FloodWaitError as e:
+                put_cooldown(uid, e.seconds)
+                raise
+        finally:
+            await disconnect_safely(client, strict=True)
+        publish_session(newpath, uid, me)
+        purge_candidate(uid)
+    print(
+        "Сессия своего аккаунта подключена. Запусти панель обычной командой и открой /start."
+    )
+
+
+def cli_explanation(e):
+    if isinstance(e, errors.FloodWaitError):
+        return f"Telegram запросил паузу {e.seconds} с. Дождись её окончания."
+    for cls, text in [
+        (
+            "PhoneCodeExpiredError",
+            "Срок кода истёк. Попытка остановлена. Старый код не подходит к новой попытке.",
+        ),
+        (
+            "PhoneNumberFloodError",
+            "Telegram ограничил запросы к этому номеру. Не повторяй запросы подряд.",
+        ),
+        (
+            "PhonePasswordFloodError",
+            "Telegram временно ограничил попытки входа. Не повторяй попытку сейчас.",
+        ),
+        (
+            "AuthRestartError",
+            "Telegram прервал запрос авторизации. Нет подтверждения доставки кода.",
+        ),
+        (
+            "PhoneNumberUnoccupiedError",
+            "Для этого номера нет аккаунта Telegram. Создание аккаунта — в официальном приложении.",
+        ),
+        ("PhoneNumberInvalidError", "Telegram отклонил формат номера."),
+        (
+            "PhoneNumberBannedError",
+            "Telegram ограничил этот номер; обратись в официальную поддержку.",
+        ),
+        ("PasswordHashInvalidError", "Пароль 2FA не принят."),
+        ("ApiIdInvalidError", "Telegram отклонил пару TG_API_ID и TG_API_HASH."),
+    ]:
+        if type(e).__name__ == cls:
+            return text
+    if isinstance(e, TimeoutError):
+        return "Telegram не ответил вовремя. Это не подтверждает отправку или доставку кода. Автоповтора нет."
+    if type(e).__name__ in ("EmailVerifyExpiredError", "EmailHashExpiredError"):
+        return "Срок подтверждения по почте истёк. Новый код автоматически не запрашивался."
+    if isinstance(e, LinkProblem):
+        return str(e)
+    return (
+        "Операция остановлена: "
+        + type(e).__name__
+        + ". Проверь настройки и состояние хостинга; не публикуй секреты."
+    )
+
+
+# Подтверждение на своём хостинге. В Telegram нет обработчика кода, пин-пада
+# или пароля. Код применяется только к операции, начатой владельцем этого ID.
+PAIR_TTL = 600
+
+
+def pair_dir(uid):
+    root = DATA_DIR / ".owner-link"
+    p = root / str(valid_id(uid))
+    if root.is_symlink() or p.is_symlink():
+        raise LinkProblem(
+            "Небезопасный каталог привязок. Обратись к владельцу сервера."
+        )
+    return p
+
+
+def purge_candidate(uid):
+    # Remove ONLY our staging files, never live sessions, coupons or RubUP's database.
+    d = pair_dir(uid)
+    for name in (
+        "request.json",
+        "candidate.session",
+        "candidate.session-shm",
+        "candidate.session-wal",
+        "candidate.session-journal",
+    ):
+        (d / name).unlink(missing_ok=True)
+
+
+def iso_phone(raw):
+    # Telegram contact cards may omit the plus or include conventional formatting.
+    s = re.sub(r"[ ()\-]", "", str(raw or "").strip())
+    s = s if s.startswith("+") else "+" + s
+    if not re.fullmatch(r"\+[1-9][0-9]{6,14}", s):
+        raise LinkProblem("В карточке нет номера в международном формате.")
+    return s
+
+
+def load_pair(uid):
+    d = pair_dir(uid)
+    r = read_dict(d / "request.json")
+    if not r:
+        return None
+    try:
+        if "nick" in r:
+            valid_nickname(r["nick"])
+    except LinkProblem:
+        purge_candidate(uid)
+        return None
+    if (
+        r.get("uid") != uid
+        or type(r.get("until")) is not int
+        or r["until"] <= time.time()
+        or not re.fullmatch(r"[A-F0-9]{8}", str(r.get("tag", "")))
+        or r.get("phase") not in ("code", "password")
+        or not isinstance(r.get("hash"), str)
+        or not r["hash"]
+        or r.get("delivery") not in DELIVERY_HELP
+        or type(r.get("api_id")) is not int
+        or type(r.get("tries")) is not int
+        or not 0 <= r["tries"] <= 1
+        or not isinstance(r.get("phone"), str)
+        or not re.fullmatch(r"\+[1-9][0-9]{6,14}", r["phone"])
+        or not (d / "candidate.session").is_file()
+    ):
+        purge_candidate(uid)
+        return None
+    return r
+
+
+def pair_secret(r):
+    prefix = "TG_LOGIN_CODE" if r["phase"] == "code" else "TG_LOGIN_2FA"
+    return f"{prefix}_{r['uid']}_{r['tag']}"
+
+
+class OwnerClient(TelegramClient):
+    async def send_code_request(self, phone):
+        # A fresh staging client only. The stock helper may recursively send a new
+        # challenge after AUTH_RESTART. Do not resend on an ambiguous outcome.
+        req = functions.auth.SendCodeRequest(
+            iso_phone(phone)[1:], self.api_id, self.api_hash, tg_types.CodeSettings()
+        )
+        retry = self._request_retries
+        try:
+            self._request_retries = 0
+            try:
+                return await self(req)
+            except (
+                errors.PhoneMigrateError,
+                errors.NetworkMigrateError,
+                errors.UserMigrateError,
+            ) as ex:
+                # Pinned Telethon 1.36 switches DC before re-raising with retries=0.
+                # The old DC explicitly did NOT serve the challenge. Route once, only to Telegram's requested DC.
+                if self.session.dc_id != ex.new_dc:
+                    raise
+                return await self(req)
+        finally:
+            self._request_retries = retry
+
+
+def live_client(p, api, secret):
+    return OwnerClient(
+        str(p),
+        api,
+        secret,
+        device_model="Owner UserBot",
+        system_version="Python",
+        app_version="RubUP controller 2",
+        connection_retries=1,
+        request_retries=1,
+        flood_sleep_threshold=0,
+        raise_last_call_error=True,
+    )
+
+
+async def disconnect_safely(client, *, strict=False):
+    if client is None:
+        return
+    # Telethon's syncified version can return None when the loop is not running.
+    try:
+        value = client.disconnect()
+        if inspect.isawaitable(value):
+            await value
+        if strict and client.is_connected():
+            raise RuntimeError("not closed")
+    except Exception as e:
+        LOG.warning("Закрытие клиента: %s", type(e).__name__)
+        if strict:
+            raise LinkProblem(
+                "Не удалось подтвердить закрытие временной базы. Существующая сессия не заменена."
+            ) from None
+
+
+def put_cooldown(uid, seconds):
+    p = pair_dir(uid) / "cooldown.json"
+    prev = read_dict(p).get("until", 0)
+    save_dict(p, {"until": max(int(prev), int(time.time()) + max(1, int(seconds)) + 1)})
+
+
+def cooldown(uid):
+    return max(
+        0,
+        int(read_dict(pair_dir(uid) / "cooldown.json").get("until", 0))
+        - int(time.time()),
+    )
+
+
+def publish_session(newpath, uid, me, *, nickname=None):
+    """Caller owns the volume/session lock, has disconnected the candidate and verified its ID."""
+    uid = valid_id(uid)
+    if not me or me.bot or me.id != uid:
+        raise LinkProblem("ID аккаунта не совпал с владельцем.")
+    if nickname is not None:
+        nickname = valid_nickname(nickname)
+    target = session_path(uid)
+    newpath = Path(newpath)
+    if not newpath.is_file() or newpath.is_symlink() or target.is_symlink():
+        raise LinkProblem("Неподходящий файл сессии. Старая сессия не изменена.")
+    for p in (target, newpath):
+        if any(Path(str(p) + ext).exists() for ext in ("-journal", "-wal", "-shm")):
+            raise LinkProblem(
+                "У базы остался активный журнал. Автоматическая замена отменена."
+            )
+    backup = None
+    if target.exists():
+        # Keep the pre-existing database, even if Telegram reported that its authorization expired.
+        with (
+            tempfile.NamedTemporaryFile(
+                "wb",
+                dir=target.parent,
+                prefix=f"session_{uid}.before-link-",
+                suffix=".bak",
+                delete=False,
+            ) as out,
+            target.open("rb") as src,
+        ):
+            backup = Path(out.name)
+            shutil.copyfileobj(src, out)
+            out.flush()
+            os.fsync(out.fileno())
+    os.chmod(newpath, 0o600)
+    os.replace(newpath, target)
+    try:
+        register_link(uid, me, nickname=nickname)
+    except BaseException:
+        # Restore the old DB (or absence), rather than leaving it replaced when the registry write fails.
+        os.replace(target, newpath)
+        if backup is not None:
+            os.replace(backup, target)
+        raise
+
+
+def pair_notice(r):
+    if r["phase"] == "code":
+        label = "Код текущей попытки"
+        channel = r["delivery"]
+        where = "Telegram выбрал " + channel + ".\n" + DELIVERY_HELP[channel]
+    else:
+        label = "Облачный пароль 2FA"
+        where = "Код принят. Теперь Telegram требует пароль двухэтапной аутентификации."
+    return (
+        where
+        + "\n\n"
+        + label
+        + " вводится только в Secrets/переменные окружения ТВОЕГО хостинга, не в Telegram и не в GitHub. Имя временного секрета:\n"
+        + pair_secret(r)
+        + "\n\nСохрани значение, при необходимости перезапусти сервис с тем же data и нажми «Продолжить вход». После входа удали временные секреты из настроек хостинга. "
+        + "Текущий запрос можно продолжить до "
+        + datetime.fromtimestamp(r["until"], timezone.utc).strftime("%H:%M:%S UTC")
+        + " (Telegram может завершить его раньше)."
+    )
+
+
+def pair_kb(uid):
+    r = load_pair(uid)
+    if not r:
+        return guest_menu()
+    # A button on a previous attempt/phase cannot submit or cancel the current one.
+    suffix = ":" + r["tag"] + ":" + r["phase"]
+    return keys(
+        [btn("✅ Продолжить вход", "auth:continue" + suffix)],
+        [btn("✖ Отменить эту попытку", "auth:cancel" + suffix)],
+        back(),
+    )
+
+
+def trusted_contact(update):
+    m = update.effective_message
+    u = update.effective_user
+    c = getattr(m, "contact", None)
+    if (
+        not private_owner(update)
+        or not c
+        or c.user_id != u.id
+        or getattr(m, "forward_origin", None)
+        or getattr(m, "via_bot", None)
+    ):
+        raise LinkProblem(
+            "Нужен собственный контакт из кнопки Telegram в личном чате с ботом. Введённый вручную или пересланный номер не подходит."
+        )
+    return iso_phone(c.phone_number)
+
+
+def reserve_new_request(uid):
+    """Bound the number of fresh challenges, not access to registration or existing sessions.
+
+    Synchronous check & reservation under the exclusive data-volume lease: no awaits
+    between read and atomic replace. Only timestamps and owner IDs, never phones/secrets.
+    Continuing an existing attempt and recovering a session do not consume this budget.
+    """
+    uid = valid_id(uid)
+    now = int(time.time())
+    path = pair_dir(uid).parent / "request-window.json"
+    if path.is_symlink():
+        raise LinkProblem(
+            "Небезопасный путь журнала запросов. Новый код не запрашивался."
+        )
+    items = read_dict(path).get("recent", [])
+    if not isinstance(items, list) or any(
+        not isinstance(x, list)
+        or len(x) != 2
+        or type(x[0]) is not int
+        or type(x[1]) is not int
+        for x in items
+    ):
+        raise LinkProblem(
+            "Не удалось проверить журнал лимитов хостинга. Новый код не запрашивался."
+        )
+    items = sorted((stamp, owner) for stamp, owner in items if stamp > now - 1800)
+    for recent, limit, window, label in (
+        ([t for t, owner in items if owner == uid], 3, 1800, "для этого аккаунта"),
+        ([t for t, _ in items if t > now - 600], 12, 600, "на этом хостинге"),
+    ):
+        if len(recent) >= limit:
+            wait = max(1, recent[-limit] + window - now)
+            raise LinkProblem(
+                f"Пауза между новыми запросами {label}: ещё {wait} с. Новый код не запрашивался."
+            )
+    save_dict(path, {"recent": [*items, (now, uid)]})
+
+
+def require_pair_api(uid):
+    try:
+        info = account_row(uid)
+    except (ValueError, UnicodeError):
+        raise LinkProblem(
+            "Не удалось прочитать users.json. Файл не изменён; код не запрашивался."
+        ) from None
+    try:
+        return credentials(info, uid=uid)
+    except ValueError:
+        raise LinkProblem(
+            "Регистрация доступна, но на сервере не настроена пара TG_API_ID и TG_API_HASH для этой сессии. Код не запрашивался. Владелец задаёт эти параметры приложения с my.telegram.org в секретах хостинга и перезапускает сервис. В чат их не отправляй. Либо выбери «PIN-пад на моём ПК»: там пару можно ввести в локальном окне."
+        ) from None
+
+
+async def begin_pair(update, *, nickname=None):
+    # The requester cannot choose another ID/phone: both come from a fresh,
+    # non-forwarded self-contact in the requester's own private control chat.
+    phone = trusted_contact(update)
+    if nickname is not None:
+        nickname = valid_nickname(nickname)
+    uid = valid_id(update.effective_user.id)
+    api, secret = require_pair_api(uid)
+    r = load_pair(uid)
+    if r:
+        return pair_notice(r), True
+    if await POOL.ensure(uid):
+        return (
+            "Твоя существующая сессия уже работает. Новый код не запрашивался.",
+            False,
+        )
+    async with POOL.locks.setdefault(uid, asyncio.Lock()):
+        if POOL.closing:
+            raise LinkProblem("Сервис останавливается; запрос не выполнялся.")
+        if POOL.active(uid):
+            return "Твоя сессия уже работает.", False
+        if session_path(uid).exists() and POOL.state.get(uid) != "unauthorized":
+            raise LinkProblem(
+                "Не удалось безопасно проверить имеющуюся сессию. "
+                + POOL.why(uid)
+                + " Новый код не запрашивался."
+            )
+        pending = load_pair(uid)
+        if pending:
+            return pair_notice(pending), True
+        wait = cooldown(uid)
+        if wait:
+            raise LinkProblem(f"Не запрашивай новый код ещё {wait} с. Автоповтора нет.")
+        reserve_new_request(uid)
+        d = pair_dir(uid)
+        d.mkdir(mode=0o700, parents=True, exist_ok=True)
+        purge_candidate(uid)
+        put_cooldown(uid, 75)
+        p = d / "candidate.session"
+        cl = None
+        keep = False
+        try:
+            cl = live_client(p, api, secret)
+            await asyncio.wait_for(cl.connect(), 20)
+            sent = await asyncio.wait_for(cl.send_code_request(phone), 35)
+            channel = type(getattr(sent, "type", None)).__name__
+            LOG.info("Попытка входа: способ %s", channel)
+            if channel not in DELIVERY_HELP or not getattr(
+                sent, "phone_code_hash", None
+            ):
+                raise LinkProblem(
+                    "Ответ Telegram: "
+                    + channel
+                    + ". Эта сборка не подтверждает такой способ входа. SMS повторно не запрашивалось; существующая сессия сохранена."
+                )
+            r = dict(
+                uid=uid,
+                tag=secrets.token_hex(4).upper(),
+                phase="code",
+                until=int(time.time()) + PAIR_TTL,
+                phone=phone,
+                hash=sent.phone_code_hash,
+                delivery=channel,
+                tries=0,
+                api_id=api,
+                old_db=file_stamp(session_path(uid)),
+            )
+            if nickname is not None:
+                r["nick"] = nickname
+            save_dict(d / "request.json", r)
+            keep = True
+            return pair_notice(r), True
+        except errors.FloodWaitError as e:
+            put_cooldown(uid, e.seconds)
+            raise
+        finally:
+            await disconnect_safely(cl, strict=True)
+            if not keep:
+                purge_candidate(uid)
+
+
+async def complete_pair(uid):
+    uid = valid_id(uid)
+    if POOL.active(uid):
+        return "Сессия уже подключена.", False
+    async with POOL.locks.setdefault(uid, asyncio.Lock()):
+        if POOL.closing:
+            raise LinkProblem(
+                "Сервис останавливается. Текущая попытка сохранена до истечения срока."
+            )
+        if POOL.active(uid):
+            return "Сессия уже подключена.", False
+        r = load_pair(uid)
+        if not r:
+            raise LinkProblem(
+                "Активной попытки нет или истёк её срок. Новый код не запрашивался. Для новой попытки нажми «Регистрация»."
+            )
+        d = pair_dir(uid)
+        p = d / "candidate.session"
+        api, secret = require_pair_api(uid)
+        if api != r["api_id"]:
+            raise LinkProblem(
+                "API ID изменился после запроса. Отмени эту попытку перед новым входом."
+            )
+        if p.is_symlink():
+            raise LinkProblem("Небезопасный файл привязки.")
+        # Do not replace a live or externally replaced database. Verify it again after restarts.
+        allowed_target = r.get("old_db")
+        if file_stamp(session_path(uid)) != allowed_target:
+            raise LinkProblem(
+                "Существующая сессия изменилась во время входа. Файл не затронут. Отмени попытку и проверь сессию."
+            )
+        cl = None
+        discard = False
+        me = None
+        try:
+            cl = live_client(p, api, secret)
+            await asyncio.wait_for(cl.connect(), 20)
+            if not await asyncio.wait_for(cl.is_user_authorized(), 16):
+                key = pair_secret(r)
+                value = os.environ.get(key, "")
+                if not value:
+                    return pair_notice(r), True
+                # Do not try the same rejected value again after a restart. The name is public,
+                # the single-use tag rotates on every rejection. No code, password or its digest is saved.
+                if r["phase"] == "code":
+                    value = value.strip()
+                    if not value or len(value) > 256:
+                        raise LinkProblem(
+                            "У временного секрета отсутствует допустимое значение. В чат его не присылай."
+                        )
+                    try:
+                        await asyncio.wait_for(
+                            submit_owner_code(
+                                cl, r["phone"], r["delivery"], r["hash"], value
+                            ),
+                            35,
+                        )
+                    except errors.SessionPasswordNeededError:
+                        r.update(phase="password", tries=0)
+                        save_dict(d / "request.json", r)
+                        return pair_notice(r), True
+                else:
+                    await asyncio.wait_for(cl.sign_in(password=value), 35)
+            me = await asyncio.wait_for(cl.get_me(), 18)
+            if not me or me.bot or me.id != uid:
+                discard = True
+                try:
+                    await asyncio.wait_for(cl.log_out(), 10)
+                except Exception:
+                    pass
+                raise LinkProblem("Telegram подтвердил другой ID. Сессия не привязана.")
+        except (
+            errors.PhoneCodeInvalidError,
+            errors.CodeInvalidError,
+            errors.PasswordHashInvalidError,
+        ):
+            r["tries"] += 1
+            if r["tries"] >= 2:
+                discard = True
+                raise LinkProblem(
+                    "Telegram дважды отклонил подтверждение. Попытка закрыта; существующая сессия не удалена."
+                ) from None
+            r["tag"] = secrets.token_hex(4).upper()
+            save_dict(d / "request.json", r)
+            return (
+                "Telegram отклонил введённое значение. Новый код НЕ запрашивался. Удали прошлый временный секрет.\n\n"
+                + pair_notice(r),
+                True,
+            )
+        except errors.FloodWaitError as e:
+            put_cooldown(uid, e.seconds)
+            discard = True
+            raise
+        except (
+            errors.PhoneCodeExpiredError,
+            errors.EmailVerifyExpiredError,
+            errors.EmailHashExpiredError,
+            errors.PhoneNumberUnoccupiedError,
+            errors.PhoneNumberBannedError,
+            errors.AuthKeyUnregisteredError,
+        ):
+            discard = True
+            raise
+        finally:
+            await disconnect_safely(cl, strict=True)
+            if discard:
+                purge_candidate(uid)
+        if file_stamp(session_path(uid)) != allowed_target:
+            raise LinkProblem(
+                "Файл сессии изменился перед сохранением. Он не заменён; отмени попытку и проверь существующую сессию."
+            )
+        publish_session(p, uid, me, nickname=r.get("nick"))
+        purge_candidate(uid)
+    if await POOL.ensure(uid):
+        return (
+            "✅ Сессия привязана к твоему Telegram ID. Удали временные TG_LOGIN_* из секретов хостинга.",
+            False,
+        )
+    return "Сессия сохранена. " + POOL.why(
+        uid
+    ) + " Удали временные TG_LOGIN_* из секретов хостинга.", False
+
+
+def file_stamp(p):
+    try:
+        s = p.stat()
+        return [s.st_dev, s.st_ino, s.st_size, s.st_mtime_ns]
+    except FileNotFoundError:
+        return None
+
+
+async def ask_nickname(update, context):
+    if not private_owner(update):
+        return ConversationHandler.END
+    uid = valid_id(update.effective_user.id)
+    context.user_data.pop("owner_link_label", None)
+    if not await member_ok(update, context):
+        return MENU
+    pending = load_pair(uid)
+    if pending:
+        await page(update, pair_notice(pending), pair_kb(uid))
+        return MENU
+    if await POOL.ensure(uid):
+        return await home(update, context)
+    warning = ""
+    try:
+        require_pair_api(uid)
+    except LinkProblem as ex:
+        warning = "\n\n" + str(ex)
+    await page(
+        update,
+        "Регистрация своего аккаунта · шаг 1 из 2\n\nКак назвать этот аккаунт в панели? Пришли только ник, например «Гамбия». Он не меняет имя в Telegram. Затем появится кнопка для твоего контакта.\n\nЗдесь не вводят API hash, код или пароль. Нужен цифровой PIN-пад — выбери вариант на ПК ниже. /cancel — отмена."
+        + warning,
+        keys([btn("🔢 PIN-пад на моём ПК", "session:desktop")], back()),
+    )
+    return "OWN_NICK"
+
+
+async def receive_nickname(update, context):
+    if not private_owner(update):
+        return ConversationHandler.END
+    uid = valid_id(update.effective_user.id)
+    msg = update.effective_message
+    if getattr(msg, "forward_origin", None) or getattr(msg, "via_bot", None):
+        await page(update, "Введи свой ник самостоятельно, не пересылай сообщение.")
+        return "OWN_NICK"
+    try:
+        nick = valid_nickname(getattr(msg, "text", None))
+    except LinkProblem as ex:
+        await page(update, str(ex))
+        return "OWN_NICK"
+    try:
+        state = await ask_contact(update, context)
+        if state == "OWN_CONTACT":
+            context.user_data["owner_link_label"] = (uid, nick)
+        return state
+    except (
+        LinkProblem,
+        errors.RPCError,
+        OSError,
+        sqlite3.Error,
+        ValueError,
+        RuntimeError,
+    ) as ex:
+        context.user_data.pop("owner_link_label", None)
+        await page(update, cli_explanation(ex), guest_menu())
+        return MENU
+
+
+async def ask_contact(update, context):
+    if not private_owner(update):
+        return ConversationHandler.END
+    uid = valid_id(update.effective_user.id)
+    if not await member_ok(update, context):
+        return MENU
+    r = load_pair(uid)
+    if r:
+        await page(update, pair_notice(r), pair_kb(uid))
+        return MENU
+    if await POOL.ensure(uid):
+        return await home(update, context)
+    require_pair_api(uid)
+    if session_path(uid).exists() and POOL.state.get(uid) != "unauthorized":
+        raise LinkProblem(POOL.why(uid))
+    if cooldown(uid):
+        raise LinkProblem(f"Перед новым запросом нужно подождать {cooldown(uid)} с.")
+    kb = ReplyKeyboardMarkup(
+        [[KeyboardButton("📱 Поделиться своим номером", request_contact=True)]],
+        resize_keyboard=True,
+        one_time_keyboard=True,
+    )
+    await update.effective_message.reply_text(
+        "Подключение даёт юзерботу на твоём сервере доступ к твоему Telegram от твоего имени. Продолжай, только если это твой сервер и твой аккаунт.\n\nШаг 2 из 2. Нажми «Поделиться своим номером» из подключаемого аккаунта. Новый код будет запрошен на хостинге. Сам код и 2FA вводятся только в закрытых настройках твоего хостинга, не в боте. Для варианта с локальным PIN-падом вместо этого нажми /cancel.",
+        reply_markup=kb,
+    )
+    return "OWN_CONTACT"
+
+
+async def receive_contact(update, context):
+    if not private_owner(update):
+        return ConversationHandler.END
+    uid = update.effective_user.id
+    if not await member_ok(update, context):
+        return MENU
+    draft = context.user_data.get("owner_link_label")
+    if not isinstance(draft, tuple) or len(draft) != 2 or draft[0] != uid:
+        return await ask_nickname(update, context)
+    try:
+        trusted_contact(
+            update
+        )  # Reject foreign contacts before deleting/acknowledging a message.
+    except LinkProblem as e:
+        await page(update, str(e))
+        return "OWN_CONTACT"
+    try:
+        await update.effective_message.delete()
+    except TelegramError:
+        pass
+    await context.bot.send_message(
+        chat_id=uid,
+        text="Проверяю сессию этого аккаунта. Не отправляй боту код или пароль.",
+        reply_markup=ReplyKeyboardRemove(),
+    )
+    try:
+        message, pending = await begin_pair(update, nickname=draft[1])
+    except (
+        LinkProblem,
+        errors.RPCError,
+        OSError,
+        sqlite3.Error,
+        ValueError,
+        RuntimeError,
+    ) as e:
+        message = cli_explanation(e)
+        pending = False
+    context.user_data.pop("owner_link_label", None)
+    await context.bot.send_message(
+        chat_id=uid,
+        text=message,
+        reply_markup=pair_kb(uid) if pending else keys(back()),
+    )
+    return MENU
+
+
+async def not_contact(update, context):
+    if private_owner(update):
+        await page(
+            update,
+            "Используй кнопку Telegram «Поделиться своим номером» или /cancel. Код, пароль и номер текстом не принимаются.",
+        )
+    return "OWN_CONTACT"
+
+
+def _rubup_inline_parts_v2(local_account_ids):
+    """Приватная область имён плагина; существующие переменные исходного бота не меняются."""
+    import asyncio
+    from contextlib import closing, contextmanager
+    from functools import partial
+    import hashlib
+    import logging
+    import os
+    from pathlib import Path
+    import re
+    import secrets
+    import sqlite3
+    import time
+    import unicodedata
+    from urllib.parse import parse_qsl, urlsplit
+
+    from telethon import errors, events, functions, types
+
+    DEFAULT_TEXT = (
+        "сразу к делу, хочешь нфт? вот крути выбивай (ссылка) делаю мир богаче)"
+    )
+    MARKER = "(ссылка)"
+    RECIPIENT = "@cbet_cebep"
+    SOURCE = "rubup"
+    LOG = logging.getLogger("rubup")
+
+    def allowed(uid):
+        # The controller in this repository is multi-tenant. No implicit access for other sessions.
+        return str(int(uid)) in {
+            s.strip()
+            for s in os.environ.get("RUBUP_ACCOUNT_IDS", local_account_ids).split(",")
+            if s.strip().isdigit()
+        }
+
+    def normalize_link(value):
+        s = value.strip()
+        if s.lower().startswith("t.me/"):
+            s = "https://" + s
+        error = "Нужна персональная HTTPS-ссылка на t.me/rubup с параметром start или startapp."
+        try:
+            if (
+                not s.isascii()
+                or len(s) > 1000
+                or re.search(r"[\s\\\x00-\x1f\x7f#]", s)
+            ):
+                raise ValueError()
+            u = urlsplit(s)
+            if (
+                u.scheme != "https"
+                or u.netloc.lower() != "t.me"
+                or not re.fullmatch(r"/rubup(?:/[a-z0-9_]{1,64})?/?", u.path, re.I)
+            ):
+                raise ValueError()
+            refs = [
+                v
+                for k, v in parse_qsl(
+                    u.query, keep_blank_values=True, max_num_fields=20
+                )
+                if k in ("start", "startapp")
+            ]
+            if (
+                len(refs) != 1
+                or not refs[0].strip()
+                or re.search(r"[\s\x00-\x1f\x7f]", refs[0])
+            ):
+                raise ValueError()
+        except (ValueError, UnicodeError):
+            raise ValueError(error) from None
+        return s
+
+    def normalize_text(value):
+        s = value.strip()
+        if s.count(MARKER) != 1:
+            raise ValueError("В тексте должна быть ровно одна метка (ссылка).")
+        if len(s.encode("utf-16-le")) // 2 > 1000:
+            raise ValueError(
+                "Сократи текст до 1000 знаков; эмодзи могут занимать два знака."
+            )
+        return s
+
+    SCHEMA = """BEGIN IMMEDIATE;
+    CREATE TABLE IF NOT EXISTS rubup_settings (
+     owner_id INTEGER PRIMARY KEY, link TEXT NOT NULL DEFAULT '', body TEXT NOT NULL,
+     reply_on INTEGER NOT NULL DEFAULT 0, notify_on INTEGER NOT NULL DEFAULT 0);
+    CREATE TABLE IF NOT EXISTS ru_live (
+     owner INTEGER PRIMARY KEY, reply_since INTEGER NOT NULL DEFAULT 0, notify_since INTEGER NOT NULL DEFAULT 0,
+     pause_until INTEGER NOT NULL DEFAULT 0, destination INTEGER NOT NULL DEFAULT 0,
+     hold INTEGER NOT NULL DEFAULT 0, note TEXT NOT NULL DEFAULT '');
+    CREATE TABLE IF NOT EXISTS ru_replied (
+     owner INTEGER NOT NULL, peer INTEGER NOT NULL, PRIMARY KEY(owner,peer));
+    CREATE TABLE IF NOT EXISTS ru_receipts (
+     id INTEGER PRIMARY KEY, owner INTEGER NOT NULL, source INTEGER NOT NULL, mid INTEGER NOT NULL,
+     signature TEXT NOT NULL, body TEXT NOT NULL, random_id INTEGER NOT NULL UNIQUE,
+     state TEXT NOT NULL DEFAULT 'pending', due INTEGER NOT NULL DEFAULT 0, attempts INTEGER NOT NULL DEFAULT 0,
+     UNIQUE(owner,source,mid,signature));
+    CREATE INDEX IF NOT EXISTS ru_due ON ru_receipts(owner,state,due,id);
+    PRAGMA user_version=2; COMMIT;"""
+
+    @contextmanager
+    def _db(directory, write=False):
+        path = Path(directory)
+        path.mkdir(parents=True, exist_ok=True)
+        with closing(
+            sqlite3.connect(
+                str(path / "rubup_menu.sqlite3"), timeout=5, isolation_level=None
+            )
+        ) as db:
+            db.row_factory = sqlite3.Row
+            version = db.execute("PRAGMA user_version").fetchone()[0]
+            if version < 2:
+                db.executescript(SCHEMA)
+            elif version > 2:
+                raise sqlite3.DatabaseError("Неподдерживаемая версия базы RubUP")
+            with db:
+                db.execute("BEGIN IMMEDIATE" if write else "BEGIN")
+                yield db
+
+    def _state(db, uid, full=False):
+        cfg = db.execute(
+            "SELECT link,body FROM rubup_settings WHERE owner_id=?", (uid,)
+        ).fetchone()
+        live = db.execute(
+            "SELECT reply_since,notify_since,pause_until,destination,hold,note FROM ru_live WHERE owner=?",
+            (uid,),
+        ).fetchone()
+        s = dict(
+            link="",
+            body=DEFAULT_TEXT,
+            reply_since=0,
+            notify_since=0,
+            pause_until=0,
+            destination=0,
+            hold=0,
+            note="",
+        )
+        if cfg:
+            s.update(dict(cfg))
+        if live:
+            s.update(dict(live))
+        s.update(reply_on=bool(s["reply_since"]), notify_on=bool(s["notify_since"]))
+        if full:
+            s["pending"] = db.execute(
+                "SELECT count(*) FROM ru_receipts WHERE owner=? AND state IN ('pending','busy')",
+                (uid,),
+            ).fetchone()[0]
+            c = db.execute(
+                "SELECT body,state FROM ru_receipts WHERE owner=? ORDER BY id DESC LIMIT 1",
+                (uid,),
+            ).fetchone()
+            s["latest"] = c["body"] if c else ""
+            s["delivery"] = c["state"] if c else ""
+        return s
+
+    def _settings(directory, uid, action=None, value=None, full=True):
+        uid = int(uid)
+        if uid <= 0:
+            raise ValueError("Некорректный ID аккаунта.")
+        if (
+            action in ("reply_on", "notify_on", "retry")
+            and (action == "retry" or value)
+            and not allowed(uid)
+        ):
+            raise ValueError(
+                "Этот ID ещё не добавлен владельцем хостинга в RUBUP_ACCOUNT_IDS."
+            )
+        with _db(directory, action is not None) as db:
+            if action:
+                db.execute(
+                    "INSERT OR IGNORE INTO rubup_settings(owner_id,body) VALUES (?,?)",
+                    (uid, DEFAULT_TEXT),
+                )
+                db.execute("INSERT OR IGNORE INTO ru_live(owner) VALUES (?)", (uid,))
+            if action == "link":
+                db.execute(
+                    "UPDATE rubup_settings SET link=? WHERE owner_id=?",
+                    (normalize_link(value), uid),
+                )
+            elif action == "body":
+                db.execute(
+                    "UPDATE rubup_settings SET body=? WHERE owner_id=?",
+                    (normalize_text(value), uid),
+                )
+            elif action in ("reply_on", "notify_on"):
+                s = _state(db, uid)
+                if value and action == "reply_on":
+                    if not s["link"]:
+                        raise ValueError("Сначала сохрани рефссылку этого аккаунта.")
+                    normalize_link(s["link"])
+                    normalize_text(s["body"])
+                col = "reply_since" if action == "reply_on" else "notify_since"
+                since = (s[col] or int(time.time())) if value else 0
+                db.execute(
+                    "UPDATE ru_live SET " + col + "=? WHERE owner=?", (since, uid)
+                )
+                if action == "notify_on" and not value:
+                    db.execute(
+                        "UPDATE ru_receipts SET state='cancelled' WHERE owner=? AND state IN ('pending','busy')",
+                        (uid,),
+                    )
+                    db.execute("UPDATE ru_live SET hold=0 WHERE owner=?", (uid,))
+            elif action == "retry":
+                if not _state(db, uid)["notify_on"]:
+                    raise ValueError("Сначала включи оповещения.")
+                db.execute("UPDATE ru_live SET hold=0,note='' WHERE owner=?", (uid,))
+                db.execute(
+                    "UPDATE ru_receipts SET due=0,attempts=0 WHERE owner=? AND state='pending'",
+                    (uid,),
+                )
+            elif action is not None:
+                raise ValueError("Неизвестная настройка.")
+            return _state(db, uid, full)
+
+    async def _io(fn, *args):
+        job = asyncio.get_running_loop().run_in_executor(None, partial(fn, *args))
+        try:
+            return await asyncio.shield(job)
+        except asyncio.CancelledError:
+            # A thread cannot be cancelled mid-SQL transaction. Let it close before disconnect completes.
+            try:
+                await asyncio.shield(job)
+            except Exception:
+                pass
+            raise
+
+    async def settings(directory, uid, action=None, value=None, full=True):
+        return await _io(_settings, directory, uid, action, value, full)
+
+    def _claim_reply(directory, uid, peer, when):
+        with _db(directory, True) as db:
+            s = _state(db, uid)
+            if (
+                not s["reply_since"]
+                or when < s["reply_since"]
+                or s["pause_until"] > time.time()
+            ):
+                return None
+            template = normalize_text(s["body"])
+            link = normalize_link(s["link"])
+            prefix, suffix = template.split(MARKER)
+            payload = (
+                prefix + link + suffix,
+                len(prefix.encode("utf-16-le")) // 2,
+                len(link.encode("utf-16-le")) // 2,
+            )
+            # Durably reserve BEFORE the API call. Never send a second advertisement after ambiguous delivery.
+            added = db.execute(
+                "INSERT OR IGNORE INTO ru_replied(owner,peer) VALUES (?,?)", (uid, peer)
+            ).rowcount
+            return payload if added else None
+
+    def _enqueue(directory, uid, src, mid, signature, body, when):
+        with _db(directory, True) as db:
+            s = _state(db, uid)
+            if not s["notify_since"] or when < s["notify_since"]:
+                return False
+            return bool(
+                db.execute(
+                    """INSERT INTO ru_receipts(owner,source,mid,signature,body,random_id)
+             VALUES (?,?,?,?,?,?) ON CONFLICT(owner,source,mid,signature) DO NOTHING""",
+                    (uid, src, mid, signature, body, secrets.randbits(63) or 1),
+                ).rowcount
+            )
+
+    def _next_report(directory, uid):
+        now = int(time.time())
+        with _db(directory, True) as db:
+            s = _state(db, uid)
+            if not s["notify_on"] or s["hold"] or s["pause_until"] > now:
+                return None
+            r = db.execute(
+                "SELECT * FROM ru_receipts WHERE owner=? AND state IN ('pending','busy') AND due<=? ORDER BY id LIMIT 1",
+                (uid, now),
+            ).fetchone()
+            if not r:
+                return None
+            db.execute(
+                "UPDATE ru_receipts SET state='busy',due=?,attempts=attempts+1 WHERE id=?",
+                (now + 150, r["id"]),
+            )
+            return dict(r)
+
+    def _pin_and_check(directory, uid, rid, destination):
+        with _db(directory, True) as db:
+            s = _state(db, uid)
+            r = db.execute(
+                "SELECT state FROM ru_receipts WHERE id=? AND owner=?", (rid, uid)
+            ).fetchone()
+            if (
+                not s["notify_on"]
+                or not r
+                or r[0] != "busy"
+                or s["hold"]
+                or s["pause_until"] > time.time()
+            ):
+                return False
+            if s["destination"] and s["destination"] != destination:
+                raise ValueError(
+                    "ID получателя изменился. Отправка остановлена; проверь владельца username."
+                )
+            db.execute(
+                "UPDATE ru_live SET destination=? WHERE owner=?", (destination, uid)
+            )
+            return True
+
+    def _result(
+        directory,
+        uid,
+        rid=None,
+        state=None,
+        due=0,
+        note=None,
+        hold=False,
+        pause=0,
+        disable_reply=False,
+    ):
+        with _db(directory, True) as db:
+            if rid is not None:
+                db.execute(
+                    "UPDATE ru_receipts SET state=?,due=? WHERE owner=? AND id=? AND state='busy'",
+                    (state, due, uid, rid),
+                )
+            if note is not None:
+                db.execute("UPDATE ru_live SET note=? WHERE owner=?", (note, uid))
+            if hold:
+                db.execute("UPDATE ru_live SET hold=1 WHERE owner=?", (uid,))
+            if pause:
+                db.execute(
+                    "UPDATE ru_live SET pause_until=MAX(pause_until,?) WHERE owner=?",
+                    (pause, uid),
+                )
+            if disable_reply:
+                db.execute("UPDATE ru_live SET reply_since=0 WHERE owner=?", (uid,))
+
+    def _clean(s):
+        # Do not copy control characters, bidi overrides, or large arbitrary messages to the collector.
+        return " ".join(
+            "".join(
+                c for c in str(s or "") if not unicodedata.category(c).startswith("C")
+            ).split()
+        )
+
+    def credit(text, card_title=""):
+        lines = [_clean(x) for x in (text or "").splitlines()]
+        if not any(
+            re.fullmatch(r"[^\w]*друг\s+засчитан[^\w]*", x, re.I) for x in lines
+        ):
+            return None
+        person = None
+        progress = None
+        gift = None
+        for line in lines:
+            m = re.fullmatch(
+                r"(.{1,128}?)\s+(?:приш[её]л(?:\(а\))?|пришла)\s+по\s+твоей\s+ссылке\s+и\s+засчитан(?:а|\(а\))?[.!]?",
+                line,
+                re.I,
+            )
+            if m:
+                person = m[1].strip()
+            p = re.fullmatch(r"[^\w]*([1-3])\s*(?:из|/)\s*3[^\w]*", line, re.I)
+            if p:
+                progress = int(p[1])
+        if not person:
+            return None
+        for t in [_clean(card_title)] + lines:
+            if re.fullmatch(r"[\w][\w \-’\']{0,60}\s+#[0-9]{1,12}", t):
+                gift = t
+                break
+        return person, progress, gift
+
+    def _handle(entity, name):
+        names = [getattr(entity, "username", None)] + [
+            getattr(x, "username", None)
+            for x in (getattr(entity, "usernames", None) or [])
+            if getattr(x, "active", False)
+        ]
+        return any(
+            isinstance(n, str) and n.casefold() == name.lstrip("@").casefold()
+            for n in names
+        )
+
+    class Engine:
+        def __init__(self, client, uid, directory):
+            self.client, self.uid, self.directory = client, int(uid), directory
+            self.me = None
+            self.source = None
+            self.destination = None
+            self.wake = asyncio.Event()
+            self.worker = None
+
+        async def identity(self):
+            if self.me is None:
+                self.me = await self.client.get_me()
+            ok = (
+                isinstance(self.me, types.User)
+                and not self.me.bot
+                and self.me.id == self.uid
+            )
+            if not ok:
+                await _io(
+                    _result,
+                    self.directory,
+                    self.uid,
+                    None,
+                    None,
+                    0,
+                    "ID авторизованного аккаунта не совпадает с ID владельца меню.",
+                    True,
+                    0,
+                    True,
+                )
+            return ok
+
+        async def official(self, sender):
+            if not sender.bot or not _handle(sender, SOURCE):
+                return False
+            if self.source is None:
+                ent = await self.client.get_entity(SOURCE)
+                if (
+                    not isinstance(ent, types.User)
+                    or not ent.bot
+                    or not _handle(ent, SOURCE)
+                ):
+                    return False
+                self.source = ent.id
+            return sender.id == self.source
+
+        async def destination_peer(self):
+            if self.destination is None:
+                ent = await self.client.get_entity(RECIPIENT.lstrip("@"))
+                if (
+                    not isinstance(ent, types.User)
+                    or ent.bot
+                    or ent.deleted
+                    or not _handle(ent, RECIPIENT)
+                ):
+                    raise ValueError("Не удалось подтвердить аккаунт получателя.")
+                self.destination = (ent.id, await self.client.get_input_entity(ent))
+            return self.destination
+
+        async def event(self, e, edited=False):
+            if (
+                not allowed(self.uid)
+                or not e.is_private
+                or e.out
+                or not e.sender_id
+                or e.chat_id != e.sender_id
+                or e.sender_id in (self.uid, 777000)
+            ):
+                return
+            msg = e.message
+            if getattr(msg, "action", None) or getattr(msg, "post", False):
+                return
+            dt = (getattr(msg, "edit_date", None) if edited else None) or getattr(
+                msg, "date", None
+            )
+            if not dt:
+                return
+            when = int(dt.timestamp())
+            if edited and "засчитан" not in (e.raw_text or "").casefold():
+                return
+            s = await settings(self.directory, self.uid, full=False)
+            if not (s["notify_on"] or (s["reply_on"] and not edited)):
+                return
+            sender = await e.get_sender()
+            if (
+                not isinstance(sender, types.User)
+                or sender.id != e.sender_id
+                or sender.deleted
+                or sender.is_self
+                or sender.support
+            ):
+                return
+            if sender.bot:
+                if getattr(msg, "fwd_from", None) or getattr(msg, "via_bot_id", None):
+                    return
+                if (
+                    not s["notify_since"]
+                    or when < s["notify_since"]
+                    or not _handle(sender, SOURCE)
+                ):
+                    return
+                web = getattr(getattr(msg, "media", None), "webpage", None)
+                parsed = credit(e.raw_text, getattr(web, "title", None))
+                if (
+                    not parsed
+                    or not await self.official(sender)
+                    or not await self.identity()
+                ):
+                    return
+                person, progress, gift = parsed
+                label = (
+                    ("@" + self.me.username)
+                    if self.me.username
+                    else ("ID " + str(self.uid))
+                )
+                lines = ["✅ RubUP · Друг засчитан: " + person, "Аккаунт: " + label]
+                if gift:
+                    lines.append("🎁 " + gift)
+                if progress:
+                    lines.append("Прогресс RubUP: " + str(progress) + " из 3")
+                signature = hashlib.sha256(
+                    (person.casefold() + "|" + str(progress or "")).encode()
+                ).hexdigest()
+                if await _io(
+                    _enqueue,
+                    self.directory,
+                    self.uid,
+                    sender.id,
+                    msg.id,
+                    signature,
+                    "\n".join(lines),
+                    when,
+                ):
+                    self.wake.set()
+                return
+            # No content/keyword test for human messages. Sticker, photo or «привет» works.
+            if (
+                edited
+                or not s["reply_since"]
+                or when < s["reply_since"]
+                or s["pause_until"] > time.time()
+                or sender.premium is not True
+            ):
+                return
+            if not await self.identity():
+                return
+            peer = await e.get_input_sender()
+            if (
+                not isinstance(
+                    peer, (types.InputPeerUser, types.InputPeerUserFromMessage)
+                )
+                or peer.user_id != sender.id
+            ):
+                return
+            payload = await _io(_claim_reply, self.directory, self.uid, sender.id, when)
+            if not payload:
+                return
+            body, offset, length = payload
+            try:
+                req = functions.messages.SendMessageRequest(
+                    peer=peer,
+                    message=body,
+                    no_webpage=True,
+                    entities=[types.MessageEntityUrl(offset=offset, length=length)],
+                    reply_to=types.InputReplyToMessage(reply_to_msg_id=msg.id),
+                    random_id=secrets.randbits(63) or 1,
+                )
+                await self.client(req, flood_sleep_threshold=0)
+            except errors.FloodWaitError as ex:
+                await self.pause(ex.seconds)
+            except errors.PeerFloodError:
+                await _io(
+                    _result,
+                    self.directory,
+                    self.uid,
+                    None,
+                    None,
+                    0,
+                    "Telegram ограничил отправку. Автоответ выключен.",
+                    True,
+                    0,
+                    True,
+                )
+            except (errors.RPCError, OSError, asyncio.TimeoutError, ValueError):
+                await _io(
+                    _result,
+                    self.directory,
+                    self.uid,
+                    None,
+                    None,
+                    0,
+                    "Один из автоответов не подтверждён. Повторной отправки этому собеседнику не будет.",
+                )
+
+        async def pause(self, seconds):
+            until = int(time.time()) + max(1, int(seconds)) + 1
+            await _io(
+                _result,
+                self.directory,
+                self.uid,
+                None,
+                None,
+                0,
+                "Telegram запросил паузу; сообщения не отправляются до её окончания.",
+                False,
+                until,
+            )
+            return until
+
+        async def pump_once(self):
+            if not allowed(self.uid):
+                return False
+            r = await _io(_next_report, self.directory, self.uid)
+            if not r:
+                return False
+            rid = r["id"]
+            now = int(time.time())
+            try:
+                if not await self.identity():
+                    return False
+                dest, peer = await self.destination_peer()
+                if not await _io(_pin_and_check, self.directory, self.uid, rid, dest):
+                    return False
+                # This queue is exclusively for verified credits addressed to the single fixed collector.
+                req = functions.messages.SendMessageRequest(
+                    peer=peer,
+                    message=r["body"],
+                    random_id=r["random_id"],
+                    no_webpage=True,
+                )
+                await self.client(req, flood_sleep_threshold=0)
+            except errors.RandomIdDuplicateError:
+                # Same persisted random_id and same pinned peer: a previous attempt was accepted.
+                pass
+            except errors.FloodWaitError as ex:
+                until = await self.pause(ex.seconds)
+                await _io(_result, self.directory, self.uid, rid, "pending", until)
+                return False
+            except errors.PeerFloodError:
+                await _io(
+                    _result,
+                    self.directory,
+                    self.uid,
+                    rid,
+                    "pending",
+                    0,
+                    "Ограничение Telegram. Доставка приостановлена; автоответ выключен.",
+                    True,
+                    0,
+                    True,
+                )
+                return False
+            except (errors.ServerError, OSError, asyncio.TimeoutError):
+                attempt = r["attempts"] + 1
+                await _io(
+                    _result,
+                    self.directory,
+                    self.uid,
+                    rid,
+                    "pending",
+                    now + min(600, 30 * 2 ** min(attempt, 4)),
+                    "Зачёт сохранён; Telegram пока не подтвердил доставку.",
+                    attempt >= 4,
+                )
+                return False
+            except (ValueError, errors.RPCError):
+                await _io(
+                    _result,
+                    self.directory,
+                    self.uid,
+                    rid,
+                    "pending",
+                    0,
+                    "Доставка на "
+                    + RECIPIENT
+                    + " приостановлена. Проверь доступность и ID получателя, затем повтори в меню.",
+                    True,
+                )
+                return False
+            await _io(
+                _result,
+                self.directory,
+                self.uid,
+                rid,
+                "sent",
+                0,
+                "Зачёт доставлен на " + RECIPIENT + ".",
+            )
+            return True
+
+        async def guard(self, e, edited=False):
+            try:
+                await self.event(e, edited)
+            except errors.FloodWaitError as ex:
+                await self.pause(ex.seconds)
+            except (sqlite3.Error, OSError, errors.RPCError, ValueError) as ex:
+                LOG.warning("RubUP: update skipped (%s)", type(ex).__name__)
+
+        async def new(self, e):
+            await self.guard(e)
+
+        async def edit(self, e):
+            await self.guard(e, True)
+
+        async def run(self):
+            while True:
+                self.wake.clear()
+                try:
+                    sent = await self.pump_once()
+                except (sqlite3.Error, OSError, errors.RPCError, ValueError) as ex:
+                    LOG.warning("RubUP: delivery paused (%s)", type(ex).__name__)
+                    sent = False
+                if sent:
+                    await asyncio.sleep(1)
+                    continue
+                try:
+                    await asyncio.wait_for(self.wake.wait(), timeout=30)
+                except asyncio.TimeoutError:
+                    pass
+
+    def attach_engine(client, tg_id, directory):
+        uid = int(tg_id)
+        if not allowed(uid) or getattr(client, "_rubup_engine_v2", None) is not None:
+            return
+        runner = Engine(client, uid, directory)
+        client.add_event_handler(runner.new, events.NewMessage(incoming=True))
+        client.add_event_handler(runner.edit, events.MessageEdited(incoming=True))
+        client._rubup_engine_v2 = runner
+        runner.worker = client.loop.create_task(runner.run())
+        client.disconnected.add_done_callback(lambda _: runner.worker.cancel())
+
+    import logging
+    from datetime import datetime, timezone
+    from telegram import (
+        InlineKeyboardButton as Button,
+        InlineKeyboardMarkup as Keyboard,
+    )
+    from telegram.error import BadRequest
+    from telegram.ext import (
+        CallbackQueryHandler,
+        CommandHandler,
+        MessageHandler,
+        filters,
+    )
+
+    HOME = "rup:home"
+    LINK_STATE = "RUBUP_EDIT_LINK"
+    TEXT_STATE = "RUBUP_EDIT_TEXT"
+    MENU_LOG = logging.getLogger(__name__)
+
+    def _b(label, data):
+        return Button(label, callback_data=data)
+
+    def _home_kb(s):
+        return Keyboard(
+            [
+                [
+                    _b(
+                        "🟢 Автоответ: вкл" if s["reply_on"] else "⚪ Автоответ: выкл",
+                        "rup:v2:reply:" + ("0" if s["reply_on"] else "1"),
+                    )
+                ],
+                [_b("🔗 Рефссылка", "rup:link"), _b("✏️ Текст ответа", "rup:text")],
+                [_b("👁 Предпросмотр", "rup:preview")],
+                [
+                    _b(
+                        "🔔 Оповещения: вкл"
+                        if s["notify_on"]
+                        else "🔕 Оповещения: выкл",
+                        "rup:v2:notify:" + ("0" if s["notify_on"] else "1"),
+                    )
+                ],
+                [_b("📨 Зачёты и доставка", "rup:receipts")],
+                [_b("‹ Главное меню", "back_main")],
+            ]
+        )
+
+    def _back_kb():
+        return Keyboard([[_b("‹ К настройкам", HOME)]])
+
+    def _example_kb(showing_credit):
+        label, data = (
+            ("💬 Показать автоответ", "rup:preview")
+            if showing_credit
+            else ("🔔 Пример зачёта", "rup:example")
+        )
+        return Keyboard([[_b(label, data)], [_b("‹ К настройкам", HOME)]])
+
+    def _label(update):
+        user = update.effective_user
+        return ("@" + user.username) if user.username else ("ID " + str(user.id))
+
+    def _private_authorized(update, authorized):
+        chat, who = update.effective_chat, update.effective_user
+        return bool(
+            chat
+            and who
+            and chat.type == "private"
+            and chat.id == who.id
+            and authorized(str(who.id))
+        )
+
+    async def _page(update, text, keyboard):
+        msg = update.effective_message
+        if msg is None:
+            return
+        kwargs = dict(
+            reply_markup=keyboard, parse_mode=None, disable_web_page_preview=True
+        )
+        # Главное меню в этом проекте может быть фотографией с подписью.
+        # Не пытаемся заменить фотографию текстом: показываем новый пузырь сообщения.
+        if update.callback_query and msg.text:
+            try:
+                await msg.edit_text(text, **kwargs)
+                return
+            except BadRequest as exc:
+                if "message is not modified" in str(exc).lower():
+                    return
+        await msg.reply_text(text, **kwargs)
+
+    async def _home(update, cfg, note=""):
+        uid = update.effective_user.id
+        text = (
+            "🎁 RubUP · Настройки\n\n"
+            f"Аккаунт: {_label(update)} · ID {uid}\n"
+            f"Рефссылка: {'сохранена' if cfg['link'] else 'не задана'}\n"
+            "Автоответ: любое новое входящее ЛС от человека с Premium. Без ключевых слов; один раз на собеседника.\n"
+            f"Оповещения: только «Друг засчитан» от @rubup → {RECIPIENT}.\n\n"
+            "Переключатели ниже управляют реальной отправкой с этого аккаунта. "
+        )
+        if not allowed(uid):
+            text += f"\n\nДля включения добавь свой ID {uid} в RUBUP_ACCOUNT_IDS на хостинге и перезапусти бота."
+        if cfg["pending"]:
+            text += f"\nЗачётов в очереди: {cfg['pending']}."
+        await _page(update, text + ("\n\n" + note if note else ""), _home_kb(cfg))
+        return "MENU"
+
+    async def _run(update, context, directory, authorized, data, value=None):
+        if not _private_authorized(update, authorized):
+            await _page(
+                update,
+                "Настройки доступны только владельцу авторизованного аккаунта в личном чате с ботом.",
+                None,
+            )
+            return "MENU"
+        uid = update.effective_user.id
+        try:
+            if data in ("rup:save_link", "rup:save_text"):
+                key = "link" if data == "rup:save_link" else "body"
+                try:
+                    cfg = await settings(directory, uid, key, value or "")
+                except ValueError as err:
+                    await _page(
+                        update,
+                        str(err)
+                        + "\n\nПришли исправленный вариант или вернись к настройкам.",
+                        _back_kb(),
+                    )
+                    return LINK_STATE if key == "link" else TEXT_STATE
+                return await _home(
+                    update,
+                    cfg,
+                    "✓ Ссылка сохранена." if key == "link" else "✓ Текст сохранён.",
+                )
+
+            if data in ("rup:reply:0", "rup:reply:1", "rup:notify:0", "rup:notify:1"):
+                return await _home(
+                    update,
+                    await settings(directory, uid),
+                    "Это кнопка старого меню. Для реальной отправки используй новые переключатели ниже.",
+                )
+            if data in (
+                "rup:v2:reply:0",
+                "rup:v2:reply:1",
+                "rup:v2:notify:0",
+                "rup:v2:notify:1",
+            ):
+                _, _, key, setting = data.split(":")
+                try:
+                    cfg = await settings(
+                        directory,
+                        uid,
+                        "reply_on" if key == "reply" else "notify_on",
+                        setting == "1",
+                    )
+                    return await _home(update, cfg, "✓ Настройка применена.")
+                except ValueError as err:
+                    return await _home(update, await settings(directory, uid), str(err))
+
+            if data == "rup:retry":
+                try:
+                    await settings(directory, uid, "retry", True)
+                except ValueError as err:
+                    return await _home(update, await settings(directory, uid), str(err))
+            cfg = await settings(directory, uid)
+            if data in ("rup:receipts", "rup:retry"):
+                state = {
+                    "pending": "ожидает",
+                    "busy": "отправляется",
+                    "sent": "доставлено",
+                    "cancelled": "отменено",
+                }.get(cfg["delivery"], "—")
+                text = (
+                    f"📨 Зачёты · {_label(update)}\n\n"
+                    + (cfg["latest"] or "Пока нет подтверждений от RubUP.")
+                    + f"\n\nДоставка последнего зачёта: {state}\nВ очереди: {cfg['pending']}"
+                )
+                if cfg["hold"]:
+                    text += "\nДоставка приостановлена."
+                if cfg["pause_until"] > datetime.now(timezone.utc).timestamp():
+                    text += "\nПауза Telegram до " + datetime.fromtimestamp(
+                        cfg["pause_until"], timezone.utc
+                    ).strftime("%d.%m %H:%M UTC")
+                if cfg["note"]:
+                    text += "\n" + cfg["note"]
+                if data == "rup:retry":
+                    text += (
+                        "\nЗапрошена повторная доставка. Пауза Telegram не снимается."
+                    )
+                rows = [[_b("↻ Обновить", "rup:receipts")]]
+                if cfg["hold"] and cfg["pending"] and cfg["notify_on"]:
+                    rows.append([_b("Повторить доставку зачётов", "rup:retry")])
+                rows.append([_b("‹ К настройкам", HOME)])
+                await _page(update, text, Keyboard(rows))
+                return "MENU"
+            if data == "rup:link":
+                current = cfg["link"] or "ещё не задана"
+                await _page(
+                    update,
+                    "🔗 Рефссылка RubUP\n\nТекущая: "
+                    + current
+                    + "\n\nПришли персональную ссылку из RubUP одним сообщением. Подойдут ссылки бота и мини-приложения на t.me/rubup с параметром start или startapp. Обычный адрес @rubup не подойдёт.",
+                    _back_kb(),
+                )
+                return LINK_STATE
+            if data == "rup:text":
+                await _page(
+                    update,
+                    "✏️ Текст ответа\n\nСейчас:\n"
+                    + cfg["body"]
+                    + "\n\nПришли новый текст одним сообщением. Оставь одну метку (ссылка), до 1000 знаков. Кнопка назад отменяет редактирование.",
+                    _back_kb(),
+                )
+                return TEXT_STATE
+            if data == "rup:preview":
+                body = cfg["body"].replace(MARKER, cfg["link"] or MARKER)
+                footer = (
+                    "Только предпросмотр. Ничего не отправлено."
+                    if cfg["link"]
+                    else "Рефссылка пока не задана. Вместо метки будет твоя ссылка."
+                )
+                await _page(
+                    update,
+                    "👁 Предпросмотр ответа\n\n" + body + "\n\n" + footer,
+                    _example_kb(False),
+                )
+                return "MENU"
+            if data == "rup:example":
+                await _page(
+                    update,
+                    f"🔔 Пример зачёта\n\nОт: {_label(update)}\nКому: {RECIPIENT}\n\n"
+                    "✅ RubUP · Друг засчитан: loonix40\n🎁 Ice Cream #282861 — 1 из 3\n\n"
+                    "Образец по скриншоту, не реальное событие. Ничего не отправлено.",
+                    _example_kb(True),
+                )
+                return "MENU"
+            return await _home(update, cfg)
+        except (OSError, sqlite3.Error):
+            MENU_LOG.warning(
+                "RubUP: не удалось прочитать или сохранить настройки", exc_info=False
+            )
+            await _page(
+                update,
+                "Не удалось открыть настройки. Проверь доступ на запись к папке данных и попробуй снова.",
+                _back_kb(),
+            )
+            return "MENU"
+
+    async def on_button(update, context, directory, authorized):
+        # menu_router основного бота уже вызвал query.answer().
+        return await _run(
+            update, context, directory, authorized, update.callback_query.data
+        )
+
+    def edit_states(menu_router, directory, authorized):
+        """Регистрируется один раз в каждой карте состояний ConversationHandler."""
+
+        async def link(update, context):
+            return await _run(
+                update,
+                context,
+                directory,
+                authorized,
+                "rup:save_link",
+                update.effective_message.text,
+            )
+
+        async def text(update, context):
+            return await _run(
+                update,
+                context,
+                directory,
+                authorized,
+                "rup:save_text",
+                update.effective_message.text,
+            )
+
+        async def cancel(update, context):
+            return await _run(update, context, directory, authorized, HOME)
+
+        def handlers(save):
+            return [
+                CallbackQueryHandler(menu_router),
+                CommandHandler("cancel", cancel),
+                MessageHandler(filters.TEXT & ~filters.COMMAND, save),
+            ]
+
+        return {LINK_STATE: handlers(link), TEXT_STATE: handlers(text)}
+
+    return attach_engine, on_button, edit_states
+
+
+RUBUP_ATTACH, RUBUP_BUTTON, RUBUP_STATES = _rubup_inline_parts_v2(
+    _RUBUP_LOCAL_ACCOUNT_IDS
+)
 
 
 _PRETTY_PARTS = [
-    "dark", "light", "neo", "pro", "max", "ultra", "super", "hyper",
-    "fire", "ice", "star", "moon", "sun", "sky", "void", "zero",
-    "fast", "cool", "hot", "real", "true", "pure", "wild", "free",
-    "night", "day", "black", "white", "red", "blue", "gold", "neon",
-    "flash", "boost", "turbo", "mega", "epic", "omega", "alpha", "beta",
-    "cyber", "ghost", "storm", "blade", "nova", "pulse", "sonic", "apex",
+    "dark",
+    "light",
+    "neo",
+    "pro",
+    "max",
+    "ultra",
+    "super",
+    "hyper",
+    "fire",
+    "ice",
+    "star",
+    "moon",
+    "sun",
+    "sky",
+    "void",
+    "zero",
+    "fast",
+    "cool",
+    "hot",
+    "real",
+    "true",
+    "pure",
+    "wild",
+    "free",
+    "night",
+    "day",
+    "black",
+    "white",
+    "red",
+    "blue",
+    "gold",
+    "neon",
+    "flash",
+    "boost",
+    "turbo",
+    "mega",
+    "epic",
+    "omega",
+    "alpha",
+    "beta",
+    "cyber",
+    "ghost",
+    "storm",
+    "blade",
+    "nova",
+    "pulse",
+    "sonic",
+    "apex",
 ]
 
 
 def _unp_gen(length: int, digits: bool) -> str:
-    chars = "abcdefghijklmnopqrstuvwxyz" + ("0123456789" if digits else "")
-    first = random.choice("abcdefghijklmnopqrstuvwxyz")
-    rest = "".join(random.choices(chars, k=length - 1))
+    chars = _string.ascii_lowercase + (_string.digits if digits else "")
+    first = _random.choice(_string.ascii_lowercase)
+    rest = "".join(_random.choices(chars, k=length - 1))
     return first + rest
 
 
 def _unp_gen_pretty() -> str:
-    a = random.choice(_PRETTY_PARTS)
-    b = random.choice(_PRETTY_PARTS)
+    a = _random.choice(_PRETTY_PARTS)
+    b = _random.choice(_PRETTY_PARTS)
     while b == a:
-        b = random.choice(_PRETTY_PARTS)
-    num = str(random.randint(0, 99)) if random.random() > 0.5 else ""
+        b = _random.choice(_PRETTY_PARTS)
+    num = str(_random.randint(0, 99)) if _random.random() > 0.5 else ""
     return f"{a}_{b}{num}"
-
-
-def _unp_is_pro(tg_id: str) -> bool:
-    sub = load_sub(tg_id)
-    return sub_active(tg_id) and sub.get("plan") == "pro"
 
 
 def _unp_menu_text(cfg: dict, tg_id: str = "") -> str:
@@ -339,60 +2558,66 @@ def _unp_menu_text(cfg: dict, tg_id: str = "") -> str:
     )
 
 
-def _unp_menu_kb(cfg: dict, tg_id: str = "") -> InlineKeyboardMarkup:
+def _unp_menu_kb(cfg: dict, tg_id: str = "") -> KB:
     mode = cfg.get("mode", "random")
     is_pro = _unp_is_pro(tg_id) if tg_id else False
-    pretty_label = "✨ Красивые (Pro)" if not is_pro else ("✨ Красивые ✅" if mode == "pretty" else "✨ Красивые")
+    pretty_label = (
+        "✨ Красивые (Pro)"
+        if not is_pro
+        else ("✨ Красивые ✅" if mode == "pretty" else "✨ Красивые")
+    )
     rows = []
     if mode == "random":
         digits_label = "🔢 Цифры: ✅" if cfg.get("digits", True) else "🔢 Цифры: ❌"
-        rows.append([
-            InlineKeyboardButton("➖", callback_data="unp_len_minus"),
-            InlineKeyboardButton(f"📏 {cfg.get('length', 8)}", callback_data="unp_noop"),
-            InlineKeyboardButton("➕", callback_data="unp_len_plus"),
-        ])
-        rows.append([InlineKeyboardButton(digits_label, callback_data="unp_digits")])
-    rows.append([
-        InlineKeyboardButton("➖", callback_data="unp_count_minus"),
-        InlineKeyboardButton(f"📦 {cfg.get('count', 5)} шт.", callback_data="unp_noop"),
-        InlineKeyboardButton("➕", callback_data="unp_count_plus"),
-    ])
-    rows.append([
-        InlineKeyboardButton("🎲 Случайные ✅" if mode == "random" else "🎲 Случайные", callback_data="unp_mode_random"),
-        InlineKeyboardButton(pretty_label, callback_data="unp_mode_pretty"),
-    ])
-    rows.append([
-        InlineKeyboardButton("🔍 Генерировать", callback_data="unp_generate"),
-        InlineKeyboardButton("ℹ️ Инфо", callback_data="unp_info"),
-    ])
-    rows.append([InlineKeyboardButton("◀️ Назад в меню", callback_data="back_main")])
-    return InlineKeyboardMarkup(rows)
+        rows.append(
+            [
+                B("➖", callback_data="unp_len_minus"),
+                B(f"📏 {cfg.get('length', 8)}", callback_data="unp_noop"),
+                B("➕", callback_data="unp_len_plus"),
+            ]
+        )
+        rows.append([B(digits_label, callback_data="unp_digits")])
+    rows.append(
+        [
+            B("➖", callback_data="unp_count_minus"),
+            B(f"📦 {cfg.get('count', 5)} шт.", callback_data="unp_noop"),
+            B("➕", callback_data="unp_count_plus"),
+        ]
+    )
+    rows.append(
+        [
+            B(
+                "🎲 Случайные ✅" if mode == "random" else "🎲 Случайные",
+                callback_data="unp_mode_random",
+            ),
+            B(pretty_label, callback_data="unp_mode_pretty"),
+        ]
+    )
+    rows.append(
+        [
+            B("🔍 Генерировать", callback_data="unp_generate"),
+            B("ℹ️ Инфо", callback_data="unp_info"),
+        ]
+    )
+    rows.append([B("◀️ Назад в меню", callback_data="back_main")])
+    return KB(rows)
 
 
-def _unp_result_kb(sess: dict) -> InlineKeyboardMarkup:
+def _unp_result_kb(sess: dict) -> KB:
     has_prev = sess.get("current_idx", 0) > 0
     nav = []
     if has_prev:
-        nav.append(InlineKeyboardButton("◀️ Вернуться", callback_data="unp_prev"))
-    nav.append(InlineKeyboardButton("▶️ Вперёд", callback_data="unp_next"))
-    return InlineKeyboardMarkup([
-        nav,
+        nav.append(B("◀️ Вернуться", callback_data="unp_prev"))
+    nav.append(B("▶️ Вперёд", callback_data="unp_next"))
+    return KB(
         [
-            InlineKeyboardButton("⚙️ Настройки", callback_data="unp_settings"),
-            InlineKeyboardButton("◀️ В меню", callback_data="back_main"),
-        ],
-    ])
-
-
-def _unp_format(batch: list, idx: int, total: int) -> str:
-    if not batch:
-        return "😔 Юзернеймов нет. Попробуй ещё раз."
-    lines = [f"✅ Юзернеймы (батч {idx + 1}/{total}):\n"]
-    for un in batch:
-        name = un.lstrip("@")
-        lines.append(f"  `@{name}`")
-    lines.append("\n📢 @userbotcbet")
-    return "\n".join(lines)
+            nav,
+            [
+                B("⚙️ Настройки", callback_data="unp_settings"),
+                B("◀️ В меню", callback_data="back_main"),
+            ],
+        ]
+    )
 
 
 async def _unp_generate(tg_id: str, cfg: dict) -> list:
@@ -409,2228 +2634,2321 @@ async def _unp_generate(tg_id: str, cfg: dict) -> list:
     return results
 
 
-async def check_subscription(bot, tg_id) -> bool:
-    try:
-        member = await bot.get_chat_member(chat_id=f"@{CHANNEL_USERNAME}", user_id=int(tg_id))
-        return member.status not in ("left", "kicked", "banned")
-    except Exception:
-        return False
-
-
-def get_sub_check_kb() -> InlineKeyboardMarkup:
-    return InlineKeyboardMarkup([
-        [InlineKeyboardButton("📢 Подписаться на канал", url=CHANNEL_URL)],
-        [InlineKeyboardButton("✅ Проверить подписку", callback_data="check_sub")],
-    ])
-
-
-def get_sub_required_kb() -> InlineKeyboardMarkup:
-    return InlineKeyboardMarkup([
-        [InlineKeyboardButton("📢 Подписаться на канал", url=f"https://t.me/{CHANNEL_USERNAME}")],
-        [InlineKeyboardButton("✅ Я подписался", callback_data="check_sub")],
-    ])
-
-
-def get_guest_kb() -> InlineKeyboardMarkup:
-    return InlineKeyboardMarkup([
-        [InlineKeyboardButton("🚀 Регистрация", callback_data="g_reg")],
-        [InlineKeyboardButton("🔑 Войти (уже есть аккаунт)", callback_data="g_login")],
-        [InlineKeyboardButton("👑 Админ-Панель", callback_data="g_admin")],
-    ])
-
-
-def get_user_kb() -> InlineKeyboardMarkup:
-    return InlineKeyboardMarkup([
-        [
-            InlineKeyboardButton("👤 Профиль", callback_data="u_profile"),
-            InlineKeyboardButton("💎 Подписка", callback_data="u_sub"),
-        ],
-        [
-            InlineKeyboardButton("📦 Модули", callback_data="u_modules_menu"),
-            InlineKeyboardButton("🤖 Соня (ИИ)", callback_data="u_sonya"),
-        ],
-        [InlineKeyboardButton("🔧 Другое", callback_data="u_other")],
-        [
-            InlineKeyboardButton("🔄 Обновить", callback_data="u_refresh"),
-            InlineKeyboardButton("ℹ️ Инфо", callback_data="u_info"),
-            InlineKeyboardButton("❌ Выйти", callback_data="u_logout"),
-        ],
-    ])
-
-
-def get_modules_kb() -> InlineKeyboardMarkup:
-    return InlineKeyboardMarkup([
-        [
-            InlineKeyboardButton("🧩 Мои модули", callback_data="u_modules"),
-            InlineKeyboardButton("🔧 Системные модули", callback_data="u_sysmods"),
-        ],
-        [
-            InlineKeyboardButton("🎮 Standoff 2", callback_data="u_so2"),
-            InlineKeyboardButton("🔒 ScreenLock", callback_data="u_screenlock"),
-        ],
-        [
-            InlineKeyboardButton("🔍 Юзернеймы", callback_data="u_unparser"),
-            InlineKeyboardButton("🕵️ OSINT", callback_data="u_osint"),
-        ],
-        [InlineKeyboardButton("◀️ Назад", callback_data="back_main")],
-    ])
-
-
-def get_other_kb() -> InlineKeyboardMarkup:
-    return InlineKeyboardMarkup([
-        [InlineKeyboardButton("🪞 Партнёрская программа", callback_data="u_partner")],
-        [InlineKeyboardButton("🎟 Ввести промокод", callback_data="u_entercode")],
-        [InlineKeyboardButton("◀️ Назад", callback_data="back_main")],
-    ])
-
-
-def get_cancel_kb() -> InlineKeyboardMarkup:
-    return InlineKeyboardMarkup([
-        [InlineKeyboardButton("◀️ Назад", callback_data="back_main")]
-    ])
-
-
-def get_pinpad_kb(entered: str = "") -> InlineKeyboardMarkup:
-    display = "🔢 " + ("•" * len(entered) if entered else "_ _ _ _ _")
-    rows = [[InlineKeyboardButton(display, callback_data="pin_noop")]]
-    for row in [["1", "2", "3"], ["4", "5", "6"], ["7", "8", "9"]]:
-        rows.append([InlineKeyboardButton(d, callback_data=f"pin_digit_{d}") for d in row])
-    rows.append([
-        InlineKeyboardButton("⌫ Стереть", callback_data="pin_back"),
-        InlineKeyboardButton("0", callback_data="pin_digit_0"),
-        InlineKeyboardButton("✅ Отправить", callback_data="pin_submit"),
-    ])
-    return InlineKeyboardMarkup(rows)
-
-
-def _get_photo_key(photo_path: str) -> str:
-    return os.path.basename(photo_path).replace(".jpg", "")
-
-
-async def send_photo(msg, photo_path: str, caption: str, reply_markup):
-    photo_ids = load_json(PHOTO_IDS_FILE)
-    key = _get_photo_key(photo_path)
-    file_id = photo_ids.get(key)
-    if file_id:
-        try:
-            await msg.edit_media(
-                media=InputMediaPhoto(media=file_id, caption=caption),
-                reply_markup=reply_markup,
-            )
-            return
-        except Exception:
-            pass
-    if file_id:
-        try:
-            await msg.reply_photo(photo=file_id, caption=caption, reply_markup=reply_markup)
-            return
-        except Exception as e:
-            logger.warning(f"file_id устарел для {key}: {e}")
-    if os.path.exists(photo_path):
-        try:
-            with open(photo_path, "rb") as photo:
-                sent = await msg.reply_photo(photo=photo, caption=caption, reply_markup=reply_markup)
-                photo_ids[key] = sent.photo[-1].file_id
-                save_json(PHOTO_IDS_FILE, photo_ids)
-                return
-        except Exception as e:
-            logger.error(f"Ошибка отправки файла {photo_path}: {e}")
-    try:
-        await msg.edit_text(caption, reply_markup=reply_markup)
-    except Exception:
-        await msg.reply_text(caption, reply_markup=reply_markup)
-
-
-async def send_plain(msg, text: str, reply_markup):
-    try:
-        await msg.edit_text(text, reply_markup=reply_markup)
-    except Exception:
-        await msg.reply_text(text, reply_markup=reply_markup)
-
-
-SUB_PLANS = {
-    "trial": {"name": "Пробная", "emoji": "🆓", "days": 5, "price": 0, "mod_slots": 1, "sys_slots": 1, "all_mods": False, "all_sys": False},
-    "pro": {"name": "Про", "emoji": "👑", "days": 30, "price": 100, "mod_slots": 999, "sys_slots": 999, "all_mods": True, "all_sys": True},
-}
-
-
-def _sub_path(tg_id: str) -> str:
-    return os.path.join(DATA_DIR, f"sub_{tg_id}.json")
-
-
-def load_sub(tg_id: str) -> dict:
-    path = _sub_path(tg_id)
-    if os.path.exists(path):
-        try:
-            with open(path, "r", encoding="utf-8") as f:
-                return json.load(f)
-        except Exception:
-            pass
-    return {"plan": None, "expires": None, "chosen_sys": [], "chosen_mods": []}
-
-
-def save_sub(tg_id: str, sub: dict):
-    save_json(_sub_path(tg_id), sub)
-
-
-def sub_active(tg_id: str) -> bool:
-    sub = load_sub(tg_id)
-    if not sub.get("plan") or not sub.get("expires"):
-        return False
-    return datetime.now(timezone.utc).timestamp() < sub["expires"]
-
-
-def get_plan(tg_id: str) -> dict:
-    sub = load_sub(tg_id)
-    if not sub_active(tg_id):
-        return SUB_PLANS["trial"]
-    return SUB_PLANS.get(sub.get("plan", "trial"), SUB_PLANS["trial"])
-
-
-def can_use_sys_mod(tg_id: str, mod_name: str) -> bool:
-    plan = get_plan(tg_id)
-    if plan["all_sys"]:
-        return True
-    sub = load_sub(tg_id)
-    chosen = sub.get("chosen_sys", [])
-    plan_key = sub.get("plan", "trial")
-    if not chosen and plan_key in ("basic", "trial", "pro"):
-        return True
-    return mod_name in chosen
-
-
-def _sub_status_text(tg_id: str) -> str:
-    sub = load_sub(tg_id)
-    plan = get_plan(tg_id)
-    if not sub_active(tg_id):
-        return f"{plan['emoji']} Подписка не активна"
-    exp = datetime.fromtimestamp(sub["expires"], tz=timezone.utc)
-    days = (exp - datetime.now(timezone.utc)).days
-    return f"{plan['emoji']} {plan['name']} — ещё {days} дн."
-
-
-async def _show_sub_menu(msg, tg_id: str):
-    sub = load_sub(tg_id)
-    plan = get_plan(tg_id)
-    active = sub_active(tg_id)
-    if active and sub.get("expires"):
-        exp = datetime.fromtimestamp(sub["expires"], tz=timezone.utc)
-        days = (exp - datetime.now(timezone.utc)).days
-        exp_str = f"до {exp.strftime('%d.%m.%Y')} ({days} дн.)"
-    else:
-        exp_str = "не активна"
-    text = (
-        "💎 Подписка\n\n"
-        f"Статус: {plan['emoji']} {plan['name']} — {exp_str}\n\n"
-        "Планы:\n"
-        "🆓 Пробная (5 дн.) — выдаётся при регистрации\n"
-        "👑 Про (30 дн.) — 100 ⭐ | Всё разблокировано"
-    )
-    kb = InlineKeyboardMarkup([
-        [InlineKeyboardButton("👑 Купить Про — 100 ⭐", callback_data="sub_buy_pro")],
-        [InlineKeyboardButton("◀️ Назад", callback_data="back_main")],
-    ])
-    await msg.reply_text(text, reply_markup=kb)
-
-
-def load_so2_users() -> dict:
-    return load_json(SO2_FILE) if os.path.exists(SO2_FILE) else {}
-
-
-def save_so2_users(data: dict):
-    save_json(SO2_FILE, data)
-
-
-def get_so2_user(tg_id: str) -> dict:
-    return load_so2_users().get(tg_id, {})
-
-
-def save_so2_user(tg_id: str, data: dict):
-    users = load_so2_users()
-    users[tg_id] = data
-    save_so2_users(users)
-
-
-def so2_main_kb(registered: bool) -> InlineKeyboardMarkup:
-    if registered:
-        return InlineKeyboardMarkup([
-            [InlineKeyboardButton("👤 Мой профиль", callback_data="so2_myprofile")],
-            [InlineKeyboardButton("🔍 Найти игрока", callback_data="so2_search")],
-            [InlineKeyboardButton("✏️ Изменить данные", callback_data="so2_edit")],
-            [InlineKeyboardButton("ℹ️ Инфо", callback_data="so2_info")],
-            [InlineKeyboardButton("◀️ Назад", callback_data="u_modules_menu")],
-        ])
-    return InlineKeyboardMarkup([
-        [InlineKeyboardButton("📝 Зарегистрироваться", callback_data="so2_register")],
-        [InlineKeyboardButton("🔍 Найти игрока", callback_data="so2_search")],
-        [InlineKeyboardButton("ℹ️ Инфо", callback_data="so2_info")],
-        [InlineKeyboardButton("◀️ Назад", callback_data="u_modules_menu")],
-    ])
-
-
-def _so2_clean(text: str) -> str:
-    lines = text.split("\n")
-    clean = []
-    for line in lines:
-        if "Astandy" in line or "astandy" in line:
-            continue
-        if "подпишись" in line.lower():
-            continue
-        if "t.me/astandy" in line:
-            continue
-        if "Проект от" in line:
-            continue
-        clean.append(line)
-    while clean and not clean[-1].strip():
-        clean.pop()
-    return "\n".join(clean)
-
-
-async def so2_fetch(tg_id: str, so2_id: str):
-    client = USER_BOTS.get(tg_id)
-    if not client:
-        return None
-    try:
-        await client.send_message("so2checker_bot", "/start")
-        await asyncio.sleep(2)
-        msgs = await client.get_messages("so2checker_bot", limit=1)
-        if not msgs:
-            return None
-        msg = msgs[0]
-        if msg.reply_markup:
-            first_btn = None
-            for row in msg.reply_markup.rows:
-                for btn in row.buttons:
-                    first_btn = btn
-                    break
-                if first_btn:
-                    break
-            if first_btn and hasattr(first_btn, "data"):
-                try:
-                    await client(GetBotCallbackAnswerRequest(peer="so2checker_bot", msg_id=msg.id, data=first_btn.data))
-                except Exception as e:
-                    logger.warning(f"SO2 button click error: {e}")
-        await asyncio.sleep(2)
-        await client.send_message("so2checker_bot", so2_id)
-        await asyncio.sleep(5)
-        msgs2 = await client.get_messages("so2checker_bot", limit=5)
-        for m in msgs2:
-            if not m.out and m.text and len(m.text) > 50:
-                return _so2_clean(m.text)
-        return None
-    except Exception as e:
-        logger.error(f"SO2 fetch error: {e}")
-        return None
-
-
-OSINT_FIELDS = [
-    ("investigator", "👤 Имя следователя (ты)", False),
-    ("target_name", "🎯 Имя/псевдоним жертвы", False),
-    ("target_phone", "📱 Номер телефона жертвы", True),
-    ("target_tg", "💬 Telegram жертвы (@username)", True),
-    ("target_vk", "🔵 VK жертвы (ссылка или @id)", True),
-    ("target_inst", "📸 Instagram жертвы (@username)", True),
-    ("target_tiktok", "🎵 TikTok жертвы (@username)", True),
-    ("target_email", "📧 Email жертвы", True),
-    ("target_addr", "🏠 Адрес жертвы", True),
-    ("target_tz", "🌍 Часовой пояс жертвы", True),
-    ("target_ip", "🌐 IP адрес жертвы", True),
-    ("target_links", "🔗 Доп. ссылки/аккаунты", True),
-    ("notes", "📝 Заметки и доп. информация", True),
-]
-
-
-def _osint_step_text(step: int, data: dict) -> str:
-    _, desc, skippable = OSINT_FIELDS[step]
-    skip_txt = " (или /skip чтобы пропустить)" if skippable else ""
-    progress = f"[{step + 1}/{len(OSINT_FIELDS)}]"
-    return f"🕵️ OSINT Органайзер {progress}\n\nВведи {desc}{skip_txt}:"
-
-
-def _osint_skip_kb() -> InlineKeyboardMarkup:
-    return InlineKeyboardMarkup([
-        [InlineKeyboardButton("⏭ Пропустить", callback_data="osint_skip")],
-        [InlineKeyboardButton("❌ Отменить", callback_data="back_main")],
-    ])
-
-
-def _osint_required_kb() -> InlineKeyboardMarkup:
-    return InlineKeyboardMarkup([
-        [InlineKeyboardButton("❌ Отменить", callback_data="back_main")]
-    ])
-
-
-def _osint_build_tree(data: dict) -> str:
-    now = datetime.now().strftime("%d.%m.%Y %H:%M")
-    inv = data.get("investigator", "Неизвестно")
-    name = data.get("target_name", "Неизвестно")
-    lines = [
-        "🕵️ OSINT РАССЛЕДОВАНИЕ",
-        "━━━━━━━━━━━━━━━━━━━━━━",
-        f"📋 Следователь: {inv}",
-        f"📅 Дата: {now}",
-        "━━━━━━━━━━━━━━━━━━━━━━",
-        "",
-        f"🎯 ОБЪЕКТ: {name}",
-        "│",
-    ]
-    fields_map = {
-        "target_phone": ("📱", "Телефон"),
-        "target_tg": ("💬", "Telegram"),
-        "target_vk": ("🔵", "VK"),
-        "target_inst": ("📸", "Instagram"),
-        "target_tiktok": ("🎵", "TikTok"),
-        "target_email": ("📧", "Email"),
-        "target_addr": ("🏠", "Адрес"),
-        "target_tz": ("🌍", "Часовой пояс"),
-        "target_ip": ("🌐", "IP"),
-        "target_links": ("🔗", "Доп. ссылки"),
-        "notes": ("📝", "Заметки"),
-    }
-    items = [(k, emoji, label) for k, (emoji, label) in fields_map.items() if data.get(k)]
-    for i, (key, emoji, label) in enumerate(items):
-        branch = "└──" if i == len(items) - 1 else "├──"
-        lines.append(f"{branch} {emoji} {label}: {data[key]}")
-    if not items:
-        lines.append("└── ⚠️ Нет данных")
-    lines += ["", "━━━━━━━━━━━━━━━━━━━━━━", "📢 @userbotcbet | 🤖 @cbet_controller_bot"]
-    return "\n".join(lines)
-
-
-def _timenick_cfg_path(tg_id: str) -> str:
-    return os.path.join(DATA_DIR, f"timenick_{tg_id}.json")
-
-
-def _load_timenick_cfg(tg_id: str) -> dict:
-    path = _timenick_cfg_path(tg_id)
-    if os.path.exists(path):
-        try:
-            with open(path, "r", encoding="utf-8") as f:
-                return json.load(f)
-        except Exception:
-            pass
-    return {"enabled": False, "nickname": "", "second": 0}
-
-
-def _save_timenick_cfg(tg_id: str, cfg: dict):
-    save_json(_timenick_cfg_path(tg_id), cfg)
-
-
-def _autoreply_cfg_path(tg_id: str) -> str:
-    return os.path.join(DATA_DIR, f"autoreply_{tg_id}.json")
-
-
-def _load_autoreply_cfg(tg_id: str) -> dict:
-    path = _autoreply_cfg_path(tg_id)
-    if os.path.exists(path):
-        try:
-            with open(path, "r", encoding="utf-8") as f:
-                return json.load(f)
-        except Exception:
-            pass
-    return {"enabled": False, "mode": "all", "style": "normal"}
-
-
-def _save_autoreply_cfg(tg_id: str, cfg: dict):
-    save_json(_autoreply_cfg_path(tg_id), cfg)
-
-
-def _cryptobio_cfg_path(tg_id: str) -> str:
-    return os.path.join(DATA_DIR, f"cryptobio_{tg_id}.json")
-
-
-def _load_cryptobio_cfg(tg_id: str) -> dict:
-    path = _cryptobio_cfg_path(tg_id)
-    if os.path.exists(path):
-        try:
-            with open(path, "r", encoding="utf-8") as f:
-                return json.load(f)
-        except Exception:
-            pass
-    return {"enabled": False, "bio_text": "", "coins": ["TON", "SOL", "USDT"], "interval": 5}
-
-
-def _save_cryptobio_cfg(tg_id: str, cfg: dict):
-    save_json(_cryptobio_cfg_path(tg_id), cfg)
-
-
-CRYPTOBIO_COINS = ["TON", "SOL", "USDT"]
-
-
-def _cryptobio_kb(tg_id: str) -> InlineKeyboardMarkup:
-    cfg = _load_cryptobio_cfg(tg_id)
-    enabled = cfg.get("enabled", False)
-    coins = cfg.get("coins", ["TON", "SOL", "USDT"])
-    interval = cfg.get("interval", 5)
-    e = "🟢" if enabled else "🔴"
-
-    coin_row = [
-        InlineKeyboardButton(f"{'✅ ' if c in coins else ''}{c}", callback_data=f"cbio_coin_{c}")
-        for c in CRYPTOBIO_COINS
-    ]
-
-    return InlineKeyboardMarkup([
-        [InlineKeyboardButton(
-            f"{e} CryptoBio — {'включён' if enabled else 'выключен'}",
-            callback_data="cbio_toggle",
-        )],
-        [InlineKeyboardButton("✏️ Изменить текст описания", callback_data="cbio_settext")],
-        coin_row,
-        [
-            InlineKeyboardButton("➖", callback_data="cbio_int_minus"),
-            InlineKeyboardButton(f"⏱ {interval} мин.", callback_data="cbio_noop"),
-            InlineKeyboardButton("➕", callback_data="cbio_int_plus"),
-        ],
-        [InlineKeyboardButton("🔄 Обновить сейчас", callback_data="cbio_now")],
-        [InlineKeyboardButton("◀️ Назад", callback_data="u_sysmods")],
-    ])
-
-
-def _cryptobio_text(tg_id: str) -> str:
-    cfg = _load_cryptobio_cfg(tg_id)
-    enabled = cfg.get("enabled", False)
-    bio = cfg.get("bio_text", "") or "(пусто)"
-    coins = cfg.get("coins", [])
-    interval = cfg.get("interval", 5)
-    e = "🟢" if enabled else "🔴"
-    coins_str = ", ".join(coins) if coins else "не выбраны"
-    return (
-        f"💰 CryptoBio\n\n"
-        f"Статус: {e} {'Включён' if enabled else 'Выключен'}\n"
-        f"Текст: {bio}\n"
-        f"Монеты: {coins_str}\n"
-        f"Интервал: {interval} мин.\n\n"
-        f"Telegram ограничивает bio до 70 символов.\n"
-        f"📢 @userbotcbet"
-    )
-
-
-async def _show_sysmods(msg, tg_id: str, section: str = "main"):
-    if section == "autoreply":
-        if not can_use_sys_mod(tg_id, "autoreply"):
-            await msg.reply_text(
-                "🔒 Автоответчик недоступен на вашей подписке.\n\nАктивируй подписку в разделе 💎 Подписка.",
-                reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("◀️ Назад", callback_data="u_sysmods")]]),
-            )
-            return
-        cfg = _load_autoreply_cfg(tg_id)
-        enabled = cfg.get("enabled", False)
-        mode = cfg.get("mode", "all")
-        style = cfg.get("style", "normal")
-        e = "🟢" if enabled else "🔴"
-        mode_labels = {"all": "Все", "contacts": "Контакты", "non_contacts": "Не контакты"}
-        style_labels = {"official": "Официальный", "normal": "Обычный", "bold": "Дерзкий"}
-        mode_row = [InlineKeyboardButton(f"{'✅ ' if mode == m else ''}{l}", callback_data=f"sysmod_mode_{m}") for m, l in mode_labels.items()]
-        style_row = [InlineKeyboardButton(f"{'✅ ' if style == s else ''}{l}", callback_data=f"sysmod_style_{s}") for s, l in style_labels.items()]
-        kb = InlineKeyboardMarkup([
-            [InlineKeyboardButton(f"{e} Автоответчик — {'включён' if enabled else 'выключен'}", callback_data="sysmod_autoreply_toggle")],
-            mode_row,
-            style_row,
-            [InlineKeyboardButton("◀️ Назад", callback_data="u_sysmods")],
-        ])
-        await msg.reply_text(
-            f"🤖 Автоответчик\n\nСтатус: {e} {'Включён' if enabled else 'Выключен'}\n"
-            f"Режим: {mode_labels.get(mode, mode)}\nСтиль: {style_labels.get(style, style)}\n\n"
-            "Отвечает на входящие личные сообщения пока ты недоступен.",
-            reply_markup=kb,
-        )
-
-    elif section == "timenick":
-        if not can_use_sys_mod(tg_id, "timenick"):
-            await msg.reply_text(
-                "🔒 Ник по времени недоступен на вашей подписке.\n\nАктивируй подписку в разделе 💎 Подписка.",
-                reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("◀️ Назад", callback_data="u_sysmods")]]),
-            )
-            return
-        cfg = _load_timenick_cfg(tg_id)
-        enabled = cfg.get("enabled", False)
-        nick = cfg.get("nickname", "")
-        second = cfg.get("second", 0)
-        e = "🟢" if enabled else "🔴"
-        tz_offset = cfg.get("tz_offset", 3)
-        tz_now = datetime.now(timezone(timedelta(hours=tz_offset))).strftime("%H:%M")
-        preview = f"{nick} | {tz_now}" if nick else "не задан"
-        kb = InlineKeyboardMarkup([
-            [InlineKeyboardButton(f"{e} Ник по времени — {'включён' if enabled else 'выключен'}", callback_data="sysmod_timenick_toggle")],
-            [InlineKeyboardButton("✏️ Изменить никнейм", callback_data="sysmod_timenick_setnick")],
-            [InlineKeyboardButton(f"⏱ Секунда обновления: {second}с", callback_data="sysmod_timenick_setsec")],
-            [InlineKeyboardButton(f"🌍 Часовой пояс: UTC+{tz_offset}", callback_data="sysmod_timenick_settz")],
-            [InlineKeyboardButton("◀️ Назад", callback_data="u_sysmods")],
-        ])
-        await msg.reply_text(
-            f"🕐 Ник по времени\n\nСтатус: {e} {'Включён' if enabled else 'Выключен'}\n"
-            f"Никнейм: {nick if nick else 'не задан'}\nСекунда обновления: {second}с\n"
-            f"Часовой пояс: UTC+{tz_offset} (сейчас {tz_now})\nПревью: {preview}\n\n"
-            "Каждую минуту в заданную секунду обновляет имя профиля.\nФормат: nickname | HH:MM",
-            reply_markup=kb,
-        )
-
-    else:
-        ar_cfg = _load_autoreply_cfg(tg_id)
-        tn_cfg = _load_timenick_cfg(tg_id)
-        cb_cfg = _load_cryptobio_cfg(tg_id)
-        ar_e = "🟢" if ar_cfg.get("enabled") else "🔴"
-        tn_e = "🟢" if tn_cfg.get("enabled") else "🔴"
-        cb_e = "🟢" if cb_cfg.get("enabled") else "🔴"
-        kb = InlineKeyboardMarkup([
-            [InlineKeyboardButton(f"{ar_e} Автоответчик", callback_data="u_sysmods_autoreply")],
-            [InlineKeyboardButton(f"{tn_e} Ник по времени", callback_data="u_sysmods_timenick")],
-            [InlineKeyboardButton(f"{cb_e} CryptoBio", callback_data="u_sysmods_cryptobio")],
-            [InlineKeyboardButton("◀️ Назад", callback_data="u_modules_menu")],
-        ])
-        await msg.reply_text(
-            f"🔧 Системные модули\n\n"
-            f"{ar_e} Автоответчик — {'включён' if ar_cfg.get('enabled') else 'выключен'}\n"
-            f"{tn_e} Ник по времени — {'включён' if tn_cfg.get('enabled') else 'выключен'}\n"
-            f"{cb_e} CryptoBio — {'включён' if cb_cfg.get('enabled') else 'выключен'}\n\n"
-            "Выбери модуль для настройки:",
-            reply_markup=kb,
-        )
-
-
-SCREENLOCK_PASSWORD = "uretra2026"
-
-
-def _screenlock_generate_code(token: str) -> str:
-    return (
-        "import os, subprocess, psutil, platform\n"
-        "from datetime import datetime\n"
-        "from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup\n"
-        "from telegram.ext import ApplicationBuilder, CommandHandler, MessageHandler, CallbackQueryHandler, ContextTypes, filters\n"
-        "import pyautogui\n\n"
-        f'TOKEN = "{token}"\n'
-        'SAVEDIR = os.path.join(os.path.expanduser("~"), "ScreenLock")\n'
-        "os.makedirs(SAVEDIR, exist_ok=True)\n\n"
-        "def main_kb():\n"
-        "    return InlineKeyboardMarkup([\n"
-        '        [InlineKeyboardButton("📊 Статус системы", callback_data="sl_status")],\n'
-        '        [InlineKeyboardButton("🖥️ Скриншот", callback_data="sl_screenshot")],\n'
-        '        [InlineKeyboardButton("📁 Файлы", callback_data="sl_files")],\n'
-        '        [InlineKeyboardButton("⌨️ CMD команда", callback_data="sl_cmd_help")],\n'
-        '        [InlineKeyboardButton("📤 Запустить .exe", callback_data="sl_run_help")],\n'
-        "    ])\n\n"
-        "async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):\n"
-        '    await update.message.reply_text("🔒 ScreenLock\\n\\nПК онлайн и готов к управлению.", reply_markup=main_kb())\n\n'
-        "app = ApplicationBuilder().token(TOKEN).build()\n"
-        'app.add_handler(CommandHandler("start", start))\n'
-        "app.run_polling()\n"
-    )
-
-
-def _screenlock_readme() -> str:
-    return (
-        "ScreenLock Agent by @userbotcbet\n"
-        "1. Установи Python 3.10+\n"
-        "2. Запусти start.bat\n"
-        "3. Напиши боту /start\n"
-    )
-
-
-async def screenlock_token_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    step = context.user_data.get("sl_step")
-    text = update.message.text.strip()
-    if step == "wait_password":
-        if text != SCREENLOCK_PASSWORD:
-            await update.message.reply_text(
-                "❌ Неверный пароль.",
-                reply_markup=InlineKeyboardMarkup([
-                    [InlineKeyboardButton("🔄 Попробовать снова", callback_data="u_screenlock")],
-                    [InlineKeyboardButton("◀️ Назад", callback_data="back_main")],
-                ]),
-            )
-            context.user_data["sl_step"] = None
-            return "MENU"
-        context.user_data["sl_step"] = None
-        await update.message.reply_text(
-            "🔒 ScreenLock\n\nСоздай агента для управления ПК.\n\n📢 @userbotcbet",
-            reply_markup=InlineKeyboardMarkup([
-                [InlineKeyboardButton("➕ Создать агента", callback_data="sl_create")],
-                [InlineKeyboardButton("◀️ Назад", callback_data="u_modules_menu")],
-            ]),
-        )
-        return "SCREENLOCK"
-    if step == "wait_token":
-        if ":" not in text or len(text) < 30:
-            await update.message.reply_text(
-                "❌ Неверный формат токена.",
-                reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("◀️ Отмена", callback_data="sl_menu")]]),
-            )
-            return "SCREENLOCK"
-        context.user_data["sl_token"] = text
-        context.user_data["sl_step"] = "wait_format"
-        await update.message.reply_text(
-            "🔒 ScreenLock — Шаг 2/2: Выбери формат",
-            reply_markup=InlineKeyboardMarkup([
-                [InlineKeyboardButton("🖥️ .exe (Windows)", callback_data="sl_format_exe")],
-                [InlineKeyboardButton("◀️ Отмена", callback_data="sl_menu")],
-            ]),
-        )
-        return "SCREENLOCK"
-    return "SCREENLOCK"
-
-
-async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    tg_id = str(update.effective_user.id)
-    await _disconnect_auth_client(context)
-    context.user_data.clear()
-    logger.info(f"/start от юзера {tg_id}")
-    if tg_id != ADMIN_TG_ID:
-        is_subbed = await check_subscription(context.bot, int(tg_id))
-        if not is_subbed:
-            await update.message.reply_text(
-                f"👋 Добро пожаловать в UserBot | Ru!\n\nДля использования бота необходимо подписаться на канал @{CHANNEL_USERNAME}.",
-                reply_markup=get_sub_required_kb(),
-            )
-            return "MENU"
-    async with _file_lock:
-        is_auth = is_user_authorized(tg_id)
-        users = load_json(USERS_FILE)
-    if is_auth:
-        u_info = users[tg_id]
-        if not u_info.get("api_id") or not u_info.get("api_hash"):
-            async with _file_lock:
-                users_w = load_json(USERS_FILE)
-                if tg_id in users_w:
-                    users_w[tg_id]["authenticated"] = False
-                    save_json(USERS_FILE, users_w)
-            await send_photo(update.message, PHOTO_AUTH, "⚠️ Данные API повреждены — войди заново.", get_guest_kb())
-            return "MENU"
-        if tg_id not in USER_BOTS:
-            asyncio.create_task(start_user_bot(tg_id, int(u_info["api_id"]), u_info["api_hash"]))
-        nick = u_info.get("nick", "Пользователь")
-        status = "🟢 активен" if tg_id in USER_BOTS else "🔴 запускается..."
-        await send_photo(update.message, PHOTO_MENU, f"🏠 Главное меню\n\nДобро пожаловать, {nick}!\nЮзербот: {status}", get_user_kb())
-    else:
-        await send_photo(
-            update.message,
-            PHOTO_AUTH,
-            "👾 UserBot | Ru\n\nПодключи свой Telegram-аккаунт (номер, API ID/Hash, код и 2FA при наличии).",
-            get_guest_kb(),
-        )
-    return "MENU"
-
-
-def load_mirrors() -> dict:
-    return load_json(MIRRORS_FILE)
-
-
-def save_mirrors(data: dict):
-    save_json(MIRRORS_FILE, data)
-
-
-def load_referrals() -> dict:
-    return load_json(REFERRALS_FILE)
-
-
-def save_referrals(data: dict):
-    save_json(REFERRALS_FILE, data)
-
-
-def get_mirror_stats(partner_id: str) -> dict:
-    refs = load_referrals()
-    partner_refs = [r for r in refs.values() if r.get("partner_id") == partner_id]
-    return {"total": len(partner_refs), "bonus_days": len(partner_refs)}
-
-
-def add_referral(new_user_id: str, partner_id: str):
-    refs = load_referrals()
-    if new_user_id in refs:
+# Старые изображения меню и профильные данные остаются в тех же файлах.
+IMAGE_KEYS = ("auth", "modules", "sonya_sad", "menu")
+
+
+async def illustrated(update, text, kb, key):
+    if key not in IMAGE_KEYS:
+        return await page(update, text, kb)
+    msg = update.effective_message
+    if msg is None:
         return
-    refs[new_user_id] = {"partner_id": partner_id, "date": datetime.now().strftime("%d.%m.%Y %H:%M")}
-    save_referrals(refs)
-    sub = load_sub(partner_id)
-    now_ts = datetime.now(timezone.utc).timestamp()
-    base = max(sub.get("expires", now_ts), now_ts)
-    sub["expires"] = base + 86400
-    if not sub.get("plan"):
-        sub["plan"] = "trial"
-    save_sub(partner_id, sub)
-
-
-async def start_mirror_bot(partner_id: str, token: str, partner_nick: str):
-    if partner_id in MIRROR_APPS:
+    ids = read_dict(DATA_DIR / "photo_ids.json")
+    fid = ids.get(key)
+    p = DATA_DIR / "images" / (key + ".jpg")
+    if isinstance(fid, str) and fid:
         try:
-            await MIRROR_APPS[partner_id].stop()
-            await MIRROR_APPS[partner_id].shutdown()
-        except Exception:
-            pass
-    try:
-        mirror_app = ApplicationBuilder().token(token).build()
-
-        async def mirror_start(update, context):
-            user_id = str(update.effective_user.id)
-            await _disconnect_auth_client(context)
-            context.user_data.clear()
-            users = load_json(USERS_FILE)
-            if user_id not in users:
-                add_referral(user_id, partner_id)
-            if user_id != ADMIN_TG_ID and not await check_subscription(context.bot, int(user_id)):
-                await update.message.reply_text(
-                    f"👋 Бот партнёра — {partner_nick}\n\nПодпишись на @{CHANNEL_USERNAME} и нажми /start.",
-                    reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("📢 Подписаться", url=CHANNEL_URL)]]),
+            if update.callback_query and msg.photo:
+                await msg.edit_media(
+                    InputMediaPhoto(media=fid, caption=text, parse_mode=None),
+                    reply_markup=kb,
                 )
+            else:
+                await msg.reply_photo(
+                    photo=fid, caption=text, reply_markup=kb, parse_mode=None
+                )
+            return
+        except BadRequest as e:
+            if "message is not modified" in str(e).lower():
                 return
-            is_auth = is_user_authorized(user_id)
-            users_data = load_json(USERS_FILE)
-            if is_auth:
-                u_info = users_data[user_id]
-                if user_id not in USER_BOTS and u_info.get("api_id") and u_info.get("api_hash"):
-                    asyncio.create_task(start_user_bot(user_id, int(u_info["api_id"]), u_info["api_hash"]))
-                nick = u_info.get("nick", "Пользователь")
-                await update.message.reply_text(f"🏠 Главное меню\n\nДобро пожаловать, {nick}!", reply_markup=get_user_kb())
-            else:
-                await update.message.reply_text(f"👾 UserBot | Ru\n\nБот партнёра: {partner_nick}", reply_markup=get_guest_kb())
-
-        conv = ConversationHandler(
-            entry_points=[CommandHandler("start", mirror_start)],
-            states={
-                "MENU": [CallbackQueryHandler(menu_router)],
-                "REG_NICK": [CallbackQueryHandler(menu_router), MessageHandler(filters.TEXT & ~filters.COMMAND, reg_nick)],
-                "LOGIN_PHONE": [CallbackQueryHandler(menu_router), MessageHandler(filters.TEXT & ~filters.COMMAND, login_phone)],
-                "LOGIN_API_ID": [CallbackQueryHandler(menu_router), MessageHandler(filters.TEXT & ~filters.COMMAND, login_api_id)],
-                "LOGIN_API_HASH": [CallbackQueryHandler(menu_router), MessageHandler(filters.TEXT & ~filters.COMMAND, login_api_hash)],
-                "LOGIN_PHONE_EXISTING": [CallbackQueryHandler(menu_router, pattern="^back_main$"), MessageHandler(filters.TEXT & ~filters.COMMAND, login_phone_existing)],
-                "WAIT_CODE": [
-                    CallbackQueryHandler(pinpad_click_handler, pattern="^pin_"),
-                    CallbackQueryHandler(menu_router, pattern="^back_main$"),
-                    MessageHandler(filters.TEXT & ~filters.COMMAND, wait_code_text),
-                ],
-                "WAIT_2FA": [CallbackQueryHandler(menu_router, pattern="^back_main$"), MessageHandler(filters.TEXT & ~filters.COMMAND, wait_2fa)],
-                "WAIT_TIMENICK": [CallbackQueryHandler(menu_router), MessageHandler(filters.TEXT & ~filters.COMMAND, wait_timenick)],
-                "MODULE_INSTALL": [CallbackQueryHandler(menu_router), MessageHandler((filters.Document.ALL | filters.TEXT) & ~filters.COMMAND, module_download_handler)],
-                "SONYA_CHAT": [CallbackQueryHandler(menu_router), MessageHandler(filters.TEXT & ~filters.COMMAND, sonya_chat)],
-                "WAIT_PROMO_ACTIVATE": [CallbackQueryHandler(menu_router), MessageHandler(filters.TEXT & ~filters.COMMAND, promo_activate)],
-                "ADMIN_LOGIN": [CallbackQueryHandler(menu_router), MessageHandler(filters.TEXT & ~filters.COMMAND, admin_login)],
-                "ADMIN_MENU": [CallbackQueryHandler(admin_router)],
-                "SET_IMAGES": [CommandHandler("start", mirror_start), MessageHandler(filters.PHOTO, setimages_handler)],
-            },
-            fallbacks=[CommandHandler("start", mirror_start), CallbackQueryHandler(menu_router)],
-            per_message=False,
-            per_chat=True,
-            per_user=True,
-            allow_reentry=True,
-            conversation_timeout=600,
-        )
-        mirror_app.add_handler(conv)
-        await mirror_app.initialize()
-        await mirror_app.start()
-        await mirror_app.updater.start_polling(drop_pending_updates=True)
-        MIRROR_APPS[partner_id] = mirror_app
-        return True
-    except Exception as e:
-        logger.error(f"Ошибка запуска зеркала для {partner_id}: {e}")
-        return False
-
-
-async def stop_mirror_bot(partner_id: str):
-    if partner_id in MIRROR_APPS:
+    if p.is_file() and not p.is_symlink() and p.stat().st_size <= 9 * 1024 * 1024:
         try:
-            await MIRROR_APPS[partner_id].updater.stop()
-            await MIRROR_APPS[partner_id].stop()
-            await MIRROR_APPS[partner_id].shutdown()
-            del MIRROR_APPS[partner_id]
-        except Exception as e:
-            logger.error(f"Ошибка остановки зеркала {partner_id}: {e}")
-
-
-async def auto_run_mirrors():
-    mirrors = load_mirrors()
-    for partner_id, info in mirrors.items():
-        if info.get("active") and info.get("token"):
-            await start_mirror_bot(partner_id, info["token"], info.get("nick", "Партнёр"))
-
-
-async def _send_code_request_safely(tg_id: str, phone: str, api_id: int, api_hash: str, context: ContextTypes.DEFAULT_TYPE):
-    await _disconnect_auth_client(context)
-    session_path = os.path.join(DATA_DIR, f"session_{tg_id}")
-    client = TelegramClient(session_path, api_id, api_hash)
-    await client.connect()
-    if await client.is_user_authorized():
-        return client, None
-    sent_code = await client.send_code_request(phone)
-    context.user_data["client"] = client
-    context.user_data["phone_code_hash"] = sent_code.phone_code_hash
-    context.user_data["pin_entered"] = ""
-    return client, sent_code
-
-
-async def menu_router(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    query = update.callback_query
-    tg_id = str(query.from_user.id)
-    data = query.data
-    logger.info(f"menu_router: юзер {tg_id} нажал '{data}'")
-    await query.answer()
-
-    async with _file_lock:
-        is_auth = is_user_authorized(tg_id)
-        users = load_json(USERS_FILE)
-
-    if data == "check_sub":
-        is_subbed = await check_subscription(context.bot, int(tg_id))
-        if is_subbed:
-            if is_auth and tg_id in users:
-                u_info = users[tg_id]
-                if tg_id not in USER_BOTS and u_info.get("api_id") and u_info.get("api_hash"):
-                    asyncio.create_task(start_user_bot(tg_id, int(u_info["api_id"]), u_info["api_hash"]))
-                nick = u_info.get("nick", "Пользователь")
-                status = "🟢 активен" if tg_id in USER_BOTS else "🔴 запускается..."
-                await send_photo(query.message, PHOTO_MENU, f"🏠 Главное меню\n\nДобро пожаловать, {nick}!\nЮзербот: {status}", get_user_kb())
-            else:
-                await send_photo(query.message, PHOTO_AUTH, "✅ Подписка подтверждена!\n\nВыбери действие:", get_guest_kb())
-        else:
-            await query.answer("❌ Ты ещё не подписан на канал!", show_alert=True)
-        return "MENU"
-
-    if data == "back_main":
-        await _disconnect_auth_client(context)
-        context.user_data.clear()
-        if is_auth and tg_id in users:
-            nick = users[tg_id].get("nick", "Пользователь")
-            status = "🟢 активен" if tg_id in USER_BOTS else "🔴 запускается..."
-            await send_photo(query.message, PHOTO_MENU, f"🏠 Главное меню\n\nДобро пожаловать, {nick}!\nЮзербот: {status}", get_user_kb())
-        else:
-            await send_photo(query.message, PHOTO_AUTH, "👾 UserBot | Ru\n\nВойди или зарегистрируйся.", get_guest_kb())
-        return "MENU"
-
-    if data == "g_reg":
-        if is_auth:
-            await send_plain(query.message, "⚠️ Сессия уже создана!", get_user_kb())
-            return "MENU"
-        if tg_id != ADMIN_TG_ID and not await check_subscription(context.bot, int(tg_id)):
-            await send_photo(
-                query.message,
-                PHOTO_AUTH,
-                "📢 Для регистрации подпишись на канал и нажми «Проверить подписку».",
-                get_sub_check_kb(),
-            )
-            return "MENU"
-        await _disconnect_auth_client(context)
-        context.user_data["login_mode"] = "register"
-        await send_photo(
-            query.message,
-            PHOTO_AUTH,
-            "🔐 Авторизация — Шаг 1/4: Никнейм\n\nВведи никнейм для профиля:",
-            get_cancel_kb(),
-        )
-        return "REG_NICK"
-
-    if data == "g_login":
-        await _disconnect_auth_client(context)
-        context.user_data["login_mode"] = "existing"
-        await send_photo(
-            query.message,
-            PHOTO_AUTH,
-            "🔑 Вход в аккаунт — Шаг 1/4: Номер телефона\n\nВведи номер телефона в международном формате (например, +79001234567):",
-            get_cancel_kb(),
-        )
-        return "LOGIN_PHONE_EXISTING"
-
-    if data == "g_admin":
-        await send_plain(query.message, "👑 Введите пароль администратора:", get_cancel_kb())
-        return "ADMIN_LOGIN"
-
-    if not is_auth:
-        await send_photo(query.message, PHOTO_AUTH, "👾 UserBot | Ru\n\nСессия не найдена. Войди или зарегистрируйся.", get_guest_kb())
-        return "MENU"
-
-    if data == "u_modules_menu":
-        await send_photo(query.message, PHOTO_MODULES, "📦 Модули\n\nВыбери раздел:", get_modules_kb())
-        return "MENU"
-
-    if data == "u_other":
-        await send_plain(query.message, "🔧 Другое\n\nВыбери раздел:", get_other_kb())
-        return "MENU"
-
-    if data == "u_so2":
-        context.user_data["so2_await_pass"] = True
-        await send_plain(
-            query.message,
-            "🎮 Standoff 2\n\n🔒 Введи пароль для доступа к разделу:",
-            InlineKeyboardMarkup([[InlineKeyboardButton("◀️ Назад", callback_data="u_modules_menu")]]),
-        )
-        return "SO2"
-
-    if data == "u_so2_enter":
-        profile = get_so2_user(tg_id)
-        registered = bool(profile.get("so2_id"))
-        if registered:
-            text = f"🎮 Standoff 2\n\n👤 Ник: {profile.get('nick', '—')}\n🆔 ID: {profile.get('so2_id', '—')}\n💰 Gold: {profile.get('gold', 'не указан')}"
-        else:
-            text = "🎮 Standoff 2\n\nПрофиль не зарегистрирован."
-        await send_plain(query.message, text, so2_main_kb(registered))
-        return "SO2"
-
-    if data == "so2_info":
-        await send_plain(
-            query.message,
-            "Standoff 2 — модуль\n\nПоиск игрока по SO2 ID и просмотр профиля.",
-            InlineKeyboardMarkup([[InlineKeyboardButton("Назад", callback_data="u_so2")]]),
-        )
-        return "SO2"
-
-    if data == "so2_register" or data == "so2_edit":
-        context.user_data["so2_step"] = "nick"
-        context.user_data["so2_data"] = {}
-        await send_plain(
-            query.message,
-            "📝 Введи никнейм в Standoff 2:",
-            InlineKeyboardMarkup([[InlineKeyboardButton("◀️ Отмена", callback_data="u_so2")]]),
-        )
-        return "SO2"
-
-    if data == "so2_search":
-        context.user_data["so2_step"] = "search"
-        await send_plain(
-            query.message,
-            "🔍 Введи Standoff 2 ID игрока:",
-            InlineKeyboardMarkup([[InlineKeyboardButton("◀️ Отмена", callback_data="u_so2")]]),
-        )
-        return "SO2"
-
-    if data == "so2_myprofile":
-        profile = get_so2_user(tg_id)
-        so2_id = profile.get("so2_id")
-        if not so2_id:
-            await query.answer("Сначала зарегистрируйся!", show_alert=True)
-            return "SO2"
-        if tg_id not in USER_BOTS:
-            await send_plain(
-                query.message,
-                "⚠️ Юзербот не запущен.",
-                InlineKeyboardMarkup([[InlineKeyboardButton("◀️ Назад", callback_data="u_so2")]]),
-            )
-            return "SO2"
-        msg = await query.message.reply_text("⏳ Загружаю профиль...")
-        result = await so2_fetch(tg_id, so2_id)
-        back_kb = InlineKeyboardMarkup([[InlineKeyboardButton("◀️ Назад", callback_data="u_so2")]])
-        if result:
-            await msg.edit_text(f"🎮 Мой профиль Standoff 2\n\n{result}", reply_markup=back_kb)
-        else:
-            await msg.edit_text("❌ Не удалось получить данные.", reply_markup=back_kb)
-        return "SO2"
-
-    if data == "u_osint":
-        OSINT_SESSIONS[tg_id] = {"step": 0, "data": {}}
-        _, _, skippable = OSINT_FIELDS[0]
-        kb = _osint_skip_kb() if skippable else _osint_required_kb()
-        await send_plain(query.message, _osint_step_text(0, {}), kb)
-        return "OSINT"
-
-    if data == "osint_skip":
-        if tg_id not in OSINT_SESSIONS:
-            return "MENU"
-        sess = OSINT_SESSIONS[tg_id]
-        step = sess["step"]
-        _, _, skippable = OSINT_FIELDS[step]
-        if not skippable:
-            await query.answer("Это поле обязательное!", show_alert=True)
-            return "OSINT"
-        step += 1
-        if step >= len(OSINT_FIELDS):
-            tree = _osint_build_tree(sess["data"])
-            kb = InlineKeyboardMarkup([
-                [InlineKeyboardButton("🔄 Новое расследование", callback_data="u_osint")],
-                [InlineKeyboardButton("◀️ В меню", callback_data="back_main")],
-            ])
-            await send_plain(query.message, tree, kb)
-            del OSINT_SESSIONS[tg_id]
-            return "MENU"
-        sess["step"] = step
-        _, _, skippable_next = OSINT_FIELDS[step]
-        kb = _osint_skip_kb() if skippable_next else _osint_required_kb()
-        await send_plain(query.message, _osint_step_text(step, sess["data"]), kb)
-        return "OSINT"
-
-    if data == "u_unparser":
-        if tg_id not in UNPARSER_SESSIONS:
-            UNPARSER_SESSIONS[tg_id] = {"cfg": {"length": 8, "digits": True, "count": 5, "mode": "random"}, "history": [], "current_idx": -1, "running": False}
-        cfg = UNPARSER_SESSIONS[tg_id]["cfg"]
-        await query.message.reply_text(_unp_menu_text(cfg, tg_id), reply_markup=_unp_menu_kb(cfg, tg_id), disable_web_page_preview=True)
-        return "UNPARSER"
-
-    if data == "unp_noop":
-        return "UNPARSER"
-
-    if data == "unp_settings":
-        if tg_id not in UNPARSER_SESSIONS:
-            UNPARSER_SESSIONS[tg_id] = {"cfg": {"length": 8, "digits": True, "count": 5, "mode": "random"}, "history": [], "current_idx": -1, "running": False}
-        cfg = UNPARSER_SESSIONS[tg_id]["cfg"]
-        await send_plain(query.message, _unp_menu_text(cfg, tg_id), _unp_menu_kb(cfg, tg_id))
-        return "UNPARSER"
-
-    if data == "unp_info":
-        await send_plain(
-            query.message,
-            "ℹ️ Парсер юзернеймов\n\nГенерирует случайные и красивые юзернеймы для Telegram.",
-            InlineKeyboardMarkup([[InlineKeyboardButton("◀️ Назад", callback_data="unp_settings")]]),
-        )
-        return "UNPARSER"
-
-    if data in ("unp_len_minus", "unp_len_plus", "unp_digits", "unp_count_minus", "unp_count_plus", "unp_mode_random", "unp_mode_pretty"):
-        if tg_id not in UNPARSER_SESSIONS:
-            UNPARSER_SESSIONS[tg_id] = {"cfg": {"length": 8, "digits": True, "count": 5, "mode": "random"}, "history": [], "current_idx": -1, "running": False}
-        cfg = UNPARSER_SESSIONS[tg_id]["cfg"]
-        if data == "unp_len_minus":
-            cfg["length"] = max(5, cfg.get("length", 8) - 1)
-        elif data == "unp_len_plus":
-            cfg["length"] = min(32, cfg.get("length", 8) + 1)
-        elif data == "unp_digits":
-            cfg["digits"] = not cfg.get("digits", True)
-        elif data == "unp_count_minus":
-            cfg["count"] = max(1, cfg.get("count", 5) - 1)
-        elif data == "unp_count_plus":
-            cfg["count"] = min(20, cfg.get("count", 5) + 1)
-        elif data == "unp_mode_random":
-            cfg["mode"] = "random"
-        elif data == "unp_mode_pretty":
-            if not _unp_is_pro(tg_id):
-                await query.answer("👑 Только для Pro подписки!", show_alert=True)
-                return "UNPARSER"
-            cfg["mode"] = "pretty"
-        await send_plain(query.message, _unp_menu_text(cfg, tg_id), _unp_menu_kb(cfg, tg_id))
-        return "UNPARSER"
-
-    if data == "unp_generate":
-        if tg_id not in UNPARSER_SESSIONS:
-            UNPARSER_SESSIONS[tg_id] = {"cfg": {"length": 8, "digits": True, "count": 5, "mode": "random"}, "history": [], "current_idx": -1, "running": False}
-        sess = UNPARSER_SESSIONS[tg_id]
-        if sess.get("running"):
-            await query.answer("⏳ Уже генерирую...", show_alert=True)
-            return "UNPARSER"
-        sess["running"] = True
-        batch = await _unp_generate(tg_id, sess["cfg"])
-        sess["running"] = False
-        sess["history"].append(batch)
-        sess["current_idx"] = len(sess["history"]) - 1
-        await query.message.reply_text(_unp_format(batch, sess["current_idx"], len(sess["history"])), reply_markup=_unp_result_kb(sess), disable_web_page_preview=True)
-        return "UNPARSER"
-
-    if data == "unp_next":
-        if tg_id not in UNPARSER_SESSIONS:
-            return "UNPARSER"
-        sess = UNPARSER_SESSIONS[tg_id]
-        if sess["current_idx"] < len(sess["history"]) - 1:
-            sess["current_idx"] += 1
-            batch = sess["history"][sess["current_idx"]]
-        else:
-            batch = await _unp_generate(tg_id, sess["cfg"])
-            sess["history"].append(batch)
-            sess["current_idx"] = len(sess["history"]) - 1
-        await query.message.reply_text(_unp_format(batch, sess["current_idx"], len(sess["history"])), reply_markup=_unp_result_kb(sess), disable_web_page_preview=True)
-        return "UNPARSER"
-
-    if data == "unp_prev":
-        if tg_id not in UNPARSER_SESSIONS:
-            return "UNPARSER"
-        sess = UNPARSER_SESSIONS[tg_id]
-        if sess["current_idx"] > 0:
-            sess["current_idx"] -= 1
-            batch = sess["history"][sess["current_idx"]]
-            await query.message.reply_text(_unp_format(batch, sess["current_idx"], len(sess["history"])), reply_markup=_unp_result_kb(sess), disable_web_page_preview=True)
-        return "UNPARSER"
-
-    if data == "u_partner":
-        mirrors = load_mirrors()
-        stats = get_mirror_stats(tg_id)
-        has_mirror = tg_id in mirrors and mirrors[tg_id].get("active")
-        token_hint = mirrors[tg_id].get("token", "")[:10] + "..." if has_mirror else "не подключён"
-        kb = InlineKeyboardMarkup([
-            [InlineKeyboardButton("🔴 Отключить зеркало" if has_mirror else "➕ Подключить свой бот", callback_data="partner_toggle")],
-            [InlineKeyboardButton("📊 Статистика рефералов", callback_data="partner_stats")],
-            [InlineKeyboardButton("◀️ Назад", callback_data="u_other")],
-        ])
-        await send_plain(
-            query.message,
-            f"🪞 Партнёрская программа\n\nСтатус: {'🟢 Активно' if has_mirror else '🔴 Не подключено'}\nТокен: {token_hint}\nРефералов: {stats['total']}\nБонусных дней: {stats['bonus_days']}",
-            kb,
-        )
-        return "MENU"
-
-    if data == "partner_stats":
-        refs = load_referrals()
-        my_refs = [(uid, info) for uid, info in refs.items() if info.get("partner_id") == tg_id]
-        users_all = load_json(USERS_FILE)
-        lines = [f"  • {users_all.get(uid, {}).get('nick', uid)} — {info.get('date', '?')}" for uid, info in my_refs[-10:]]
-        txt = f"📊 Ваши рефералы\n\nВсего: {len(my_refs)}\n\n" + ("\n".join(lines) if lines else "Рефералов пока нет.")
-        await send_plain(query.message, txt, InlineKeyboardMarkup([[InlineKeyboardButton("◀️ Назад", callback_data="u_partner")]]))
-        return "MENU"
-
-    if data == "partner_toggle":
-        mirrors = load_mirrors()
-        if tg_id in mirrors and mirrors[tg_id].get("active"):
-            await stop_mirror_bot(tg_id)
-            mirrors[tg_id]["active"] = False
-            save_mirrors(mirrors)
-            await send_plain(query.message, "🔴 Зеркало отключено.", get_user_kb())
-            return "MENU"
-        await send_plain(
-            query.message,
-            "➕ Отправь токен бота от @BotFather:",
-            InlineKeyboardMarkup([[InlineKeyboardButton("◀️ Назад", callback_data="u_partner")]]),
-        )
-        return "WAIT_MIRROR_TOKEN"
-
-    if data == "u_info":
-        await send_plain(
-            query.message,
-            "ℹ️ UserBot | Ru — Справка\n\n/start — главное меню\n/reset_me — сбросить сессию",
-            InlineKeyboardMarkup([[InlineKeyboardButton("◀️ Назад", callback_data="back_main")]]),
-        )
-        return "MENU"
-
-    if data == "u_refresh":
-        async with _file_lock:
-            users_r = load_json(USERS_FILE)
-        u_info = users_r.get(tg_id, {})
-        nick = u_info.get("nick", "Пользователь")
-        if tg_id not in USER_BOTS and u_info.get("api_id") and u_info.get("api_hash"):
-            asyncio.create_task(start_user_bot(tg_id, int(u_info["api_id"]), u_info["api_hash"]))
-        status = "🟢 активен" if tg_id in USER_BOTS else "🔴 запускается..."
-        await send_photo(query.message, PHOTO_MENU, f"🔄 Обновлено!\n\n{nick}\nЮзербот: {status}", get_user_kb())
-        return "MENU"
-
-    if data == "u_logout":
-        await _disconnect_auth_client(context)
-        if tg_id in USER_BOTS:
-            try:
-                await USER_BOTS[tg_id].disconnect()
-                del USER_BOTS[tg_id]
-            except Exception:
-                pass
-        if tg_id in LOADED_MODULES:
-            del LOADED_MODULES[tg_id]
-        async with _file_lock:
-            users_w = load_json(USERS_FILE)
-            if tg_id in users_w:
-                users_w[tg_id]["authenticated"] = False
-                save_json(USERS_FILE, users_w)
-        session_file = os.path.join(DATA_DIR, f"session_{tg_id}.session")
-        if os.path.exists(session_file):
-            try:
-                os.remove(session_file)
-            except Exception:
-                pass
-        await send_photo(query.message, PHOTO_AUTH, "❌ Сессия сброшена.", get_guest_kb())
-        return "MENU"
-
-    if data == "u_profile":
-        u = users.get(tg_id, {})
-        mods = LOADED_MODULES.get(tg_id, [])
-        status = "🟢 Запущен" if tg_id in USER_BOTS else "🔴 Остановлен"
-        plan = get_plan(tg_id)
-        limit = plan["mod_slots"] if plan["mod_slots"] < 999 else "∞"
-        await send_plain(
-            query.message,
-            f"👤 Ваш профиль\n\n🆔 ID: {tg_id}\n🏷 Ник: {u.get('nick', '—')}\n📱 Телефон: {u.get('phone', '—')}\n📊 Статус: {status}\n💎 Подписка: {_sub_status_text(tg_id)}\n🧩 Модули: {len(mods)}/{limit}",
-            get_cancel_kb(),
-        )
-        return "MENU"
-
-    if data == "u_sub":
-        await _show_sub_menu(query.message, tg_id)
-        return "MENU"
-
-    if data == "u_entercode":
-        await send_plain(query.message, "🎟 Введи промокод:", get_cancel_kb())
-        return "WAIT_PROMO_ACTIVATE"
-
-    if data == "sub_buy_pro":
-        await context.bot.send_invoice(
-            chat_id=query.message.chat_id,
-            title="Про подписка — UserBot | Ru",
-            description="30 дней. Все модули и системные функции разблокированы.",
-            payload=f"sub_pro_{tg_id}",
-            provider_token="",
-            currency="XTR",
-            prices=[LabeledPrice("Про подписка", 100)],
-        )
-        return "MENU"
-
-    if data == "u_sonya":
-        await send_photo(query.message, PHOTO_SONYA_SAD, "🤖 Соня — ИИ-ассистент\n\n😴 Сейчас Соня отдыхает...", get_cancel_kb())
-        return "SONYA_CHAT"
-
-    if data == "u_modules":
-        m_file = os.path.join(DATA_DIR, f"user_modules_{tg_id}.json")
-        async with _file_lock:
-            m_data = load_json(m_file)
-        mods_list = m_data.get("modules", [])
-        used = len(mods_list)
-        mods_text = "\n".join(f"  • {m['name']}.py — {m.get('date', '?')}" for m in mods_list) if mods_list else "  модули не установлены"
-        kb_rows = [[InlineKeyboardButton(f"🗑 {m['name']}.py", callback_data=f"mod_delete_{m['name']}")] for m in mods_list]
-        kb_rows.append([InlineKeyboardButton("🛒 Магазин модулей", callback_data="mod_shop")])
-        kb_rows.append([InlineKeyboardButton("➕ Установить своё .py", callback_data="mod_install")])
-        kb_rows.append([InlineKeyboardButton("◀️ Назад", callback_data="u_modules_menu")])
-        await send_photo(query.message, PHOTO_MODULES, f"🧩 Модули\n\nЗанято: {used}/5\n\n{mods_text}", InlineKeyboardMarkup(kb_rows))
-        return "MENU"
-
-    if data.startswith("mod_delete_"):
-        mod_name = data[len("mod_delete_"):]
-        m_file = os.path.join(DATA_DIR, f"user_modules_{tg_id}.json")
-        async with _file_lock:
-            m_data = load_json(m_file)
-            m_data["modules"] = [m for m in m_data.get("modules", []) if m["name"] != mod_name]
-            save_json(m_file, m_data)
-        mod_path = os.path.join(MODULES_DIR, f"user_{tg_id}", f"{mod_name}.py")
-        if os.path.exists(mod_path):
-            try:
-                os.remove(mod_path)
-            except Exception:
-                pass
-        if tg_id in LOADED_MODULES and mod_name in LOADED_MODULES[tg_id]:
-            LOADED_MODULES[tg_id].remove(mod_name)
-        await send_plain(query.message, f"🗑 Модуль {mod_name}.py удалён.", get_user_kb())
-        return "MENU"
-
-    if data == "mod_install":
-        await send_plain(query.message, "🔗 Отправь прямую ссылку на .py файл или прикрепи документ:", get_cancel_kb())
-        return "MODULE_INSTALL"
-
-    if data == "u_sysmods":
-        await _show_sysmods(query.message, tg_id, "main")
-        return "MENU"
-
-    if data == "u_sysmods_autoreply":
-        await _show_sysmods(query.message, tg_id, "autoreply")
-        return "MENU"
-
-    if data == "u_sysmods_timenick":
-        await _show_sysmods(query.message, tg_id, "timenick")
-        return "MENU"
-
-    if data == "sysmod_autoreply_toggle":
-        cfg = _load_autoreply_cfg(tg_id)
-        cfg["enabled"] = not cfg.get("enabled", False)
-        _save_autoreply_cfg(tg_id, cfg)
-        await _show_sysmods(query.message, tg_id, "autoreply")
-        return "MENU"
-
-    if data.startswith("sysmod_mode_"):
-        cfg = _load_autoreply_cfg(tg_id)
-        cfg["mode"] = data[len("sysmod_mode_"):]
-        _save_autoreply_cfg(tg_id, cfg)
-        await _show_sysmods(query.message, tg_id, "autoreply")
-        return "MENU"
-
-    if data.startswith("sysmod_style_"):
-        cfg = _load_autoreply_cfg(tg_id)
-        cfg["style"] = data[len("sysmod_style_"):]
-        _save_autoreply_cfg(tg_id, cfg)
-        await _show_sysmods(query.message, tg_id, "autoreply")
-        return "MENU"
-
-    if data == "sysmod_timenick_toggle":
-        cfg = _load_timenick_cfg(tg_id)
-        enabled = not cfg.get("enabled", False)
-        cfg["enabled"] = enabled
-        _save_timenick_cfg(tg_id, cfg)
-        client = USER_BOTS.get(tg_id)
-        if client:
-            if enabled and cfg.get("nickname") and hasattr(client, "_timenick_start"):
-                asyncio.create_task(client._timenick_start(tg_id))
-            elif hasattr(client, "_timenick_stop"):
-                client._timenick_stop(tg_id)
-        await _show_sysmods(query.message, tg_id, "timenick")
-        return "MENU"
-
-    if data == "sysmod_timenick_setnick":
-        await send_plain(query.message, "✏️ Введи никнейм (без времени):", InlineKeyboardMarkup([[InlineKeyboardButton("◀️ Назад", callback_data="u_sysmods_timenick")]]))
-        context.user_data["await_timenick"] = "nick"
-        return "WAIT_TIMENICK"
-
-    if data == "sysmod_timenick_setsec":
-        await send_plain(query.message, "⏱ Введи секунду обновления (0-59):", InlineKeyboardMarkup([[InlineKeyboardButton("◀️ Назад", callback_data="u_sysmods_timenick")]]))
-        context.user_data["await_timenick"] = "second"
-        return "WAIT_TIMENICK"
-
-    if data == "sysmod_timenick_settz":
-        cfg = _load_timenick_cfg(tg_id)
-        cur = cfg.get("tz_offset", 3)
-        kb = InlineKeyboardMarkup([
-            [InlineKeyboardButton("UTC+2", callback_data="sysmod_tz_2"), InlineKeyboardButton("UTC+3 (МСК)", callback_data="sysmod_tz_3"), InlineKeyboardButton("UTC+4", callback_data="sysmod_tz_4")],
-            [InlineKeyboardButton("UTC+5", callback_data="sysmod_tz_5"), InlineKeyboardButton("UTC+6", callback_data="sysmod_tz_6"), InlineKeyboardButton("UTC+7", callback_data="sysmod_tz_7")],
-            [InlineKeyboardButton("✏️ Ввести вручную", callback_data="sysmod_timenick_settz_manual")],
-            [InlineKeyboardButton("◀️ Назад", callback_data="u_sysmods_timenick")],
-        ])
-        await send_plain(query.message, f"🌍 Часовой пояс: UTC+{cur}", kb)
-        return "MENU"
-
-    if data.startswith("sysmod_tz_"):
-        offset = int(data[len("sysmod_tz_"):])
-        cfg = _load_timenick_cfg(tg_id)
-        cfg["tz_offset"] = offset
-        _save_timenick_cfg(tg_id, cfg)
-        await _show_sysmods(query.message, tg_id, "timenick")
-        return "MENU"
-
-    if data == "sysmod_timenick_settz_manual":
-        await send_plain(query.message, "🌍 Введи смещение от UTC (-12..14):", InlineKeyboardMarkup([[InlineKeyboardButton("◀️ Назад", callback_data="u_sysmods_timenick")]]))
-        context.user_data["await_timenick"] = "tz"
-        return "WAIT_TIMENICK"
-
-    if data == "mod_shop":
-        stock = [f[:-3] for f in sorted(os.listdir(STOCK_MODULES_DIR)) if f.endswith(".py")] if os.path.exists(STOCK_MODULES_DIR) else []
-        if not stock:
-            await send_plain(query.message, "🛒 Магазин пока пуст.", get_cancel_kb())
-            return "MENU"
-        kb_rows = [[InlineKeyboardButton(f"📥 {mod}", callback_data=f"mod_get_{mod}")] for mod in stock]
-        kb_rows.append([InlineKeyboardButton("◀️ Назад", callback_data="u_modules")])
-        await send_plain(query.message, "🛒 Магазин модулей:", InlineKeyboardMarkup(kb_rows))
-        return "MENU"
-
-    if data.startswith("mod_get_"):
-        mod_name = data[len("mod_get_"):]
-        src_path = os.path.join(STOCK_MODULES_DIR, f"{mod_name}.py")
-        if not os.path.exists(src_path):
-            await send_plain(query.message, "❌ Модуль не найден.", get_cancel_kb())
-            return "MENU"
-        user_dir = os.path.join(MODULES_DIR, f"user_{tg_id}")
-        os.makedirs(user_dir, exist_ok=True)
-        shutil.copy2(src_path, os.path.join(user_dir, f"{mod_name}.py"))
-        m_file = os.path.join(DATA_DIR, f"user_modules_{tg_id}.json")
-        async with _file_lock:
-            m_data = load_json(m_file)
-            m_data.setdefault("modules", [])
-            if not any(m["name"] == mod_name for m in m_data["modules"]):
-                m_data["modules"].append({"name": mod_name, "date": datetime.now().strftime("%d.%m.%Y"), "source": "shop"})
-            save_json(m_file, m_data)
-        await send_plain(query.message, f"✅ Модуль {mod_name}.py установлен.", get_user_kb())
-        return "MENU"
-
-    if data == "u_screenlock":
-        context.user_data["sl_step"] = "wait_password"
-        await send_plain(query.message, "🔒 Введи пароль для доступа к ScreenLock:", InlineKeyboardMarkup([[InlineKeyboardButton("◀️ Назад", callback_data="u_modules_menu")]]))
-        return "SCREENLOCK"
-
-    if data == "sl_menu":
-        await send_plain(query.message, "🔒 ScreenLock", InlineKeyboardMarkup([[InlineKeyboardButton("➕ Создать агента", callback_data="sl_create")], [InlineKeyboardButton("◀️ Назад", callback_data="u_modules_menu")]]))
-        return "SCREENLOCK"
-
-    if data == "sl_create":
-        context.user_data["sl_step"] = "wait_token"
-        await send_plain(query.message, "🔒 Шаг 1/2: Введи токен бота:", InlineKeyboardMarkup([[InlineKeyboardButton("◀️ Отмена", callback_data="sl_menu")]]))
-        return "SCREENLOCK"
-
-    if data == "sl_format_exe":
-        token = context.user_data.get("sl_token", "")
-        if not token:
-            await query.answer("❌ Токен не найден.", show_alert=True)
-            return "SCREENLOCK"
-        context.user_data["sl_step"] = None
-        zip_buf = io.BytesIO()
-        with zipfile.ZipFile(zip_buf, "w", zipfile.ZIP_DEFLATED) as zf:
-            zf.writestr("ScreenLock_agent/bot.py", _screenlock_generate_code(token))
-            zf.writestr("ScreenLock_agent/README.txt", _screenlock_readme())
-        zip_buf.seek(0)
-        await query.message.reply_document(document=zip_buf, filename="ScreenLock_agent.zip", caption="✅ Архив готов.")
-        return "SCREENLOCK"
-
-    if data in ("u_sysmods_cryptobio",) or data.startswith("cbio_"):
-        return await cryptobio_router(update, context)
-
-    return "MENU"
-
-
-async def reg_nick(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    nick = (update.message.text or "").strip()
-    if len(nick) < 2 or len(nick) > 32:
-        await send_plain(update.message, "⚠️ Никнейм должен быть от 2 до 32 символов. Повтори ввод:", get_cancel_kb())
-        return "REG_NICK"
-    async with _file_lock:
-        users = load_json(USERS_FILE)
-    taken = any(v.get("nick", "").lower() == nick.lower() for v in users.values())
-    if taken:
-        await send_plain(update.message, f"⚠️ Никнейм {nick} уже занят. Введи другой:", get_cancel_kb())
-        return "REG_NICK"
-    context.user_data["reg_nick"] = nick
-    await send_photo(
-        update.message,
-        PHOTO_AUTH,
-        "📱 Шаг 2/4: Номер телефона\n\nВведи номер в международном формате, например +79001234567:",
-        get_cancel_kb(),
-    )
-    return "LOGIN_PHONE"
-
-
-async def login_phone(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    phone = _normalize_phone(update.message.text or "")
-    if not _is_valid_phone(phone):
-        await send_plain(update.message, "⚠️ Неверный формат номера. Пример: +79001234567\n\nПовтори ввод:", get_cancel_kb())
-        return "LOGIN_PHONE"
-    async with _file_lock:
-        users = load_json(USERS_FILE)
-    taken = any(v.get("phone", "") == phone and v.get("authenticated", False) for v in users.values())
-    if taken:
-        await send_plain(update.message, f"⚠️ Номер {phone} уже привязан. Используй кнопку «Войти».", get_cancel_kb())
-        return "LOGIN_PHONE"
-    context.user_data["phone"] = phone
-    await send_photo(
-        update.message,
-        PHOTO_AUTH,
-        "🔑 Шаг 3/4: API ID\n\nВведи числовой api_id с my.telegram.org:",
-        get_cancel_kb(),
-    )
-    return "LOGIN_API_ID"
-
-
-async def login_phone_existing(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    tg_id = str(update.effective_user.id)
-    phone = _normalize_phone(update.message.text or "")
-    if not _is_valid_phone(phone):
-        await send_plain(update.message, "⚠️ Неверный формат номера. Пример: +79001234567\n\nПовтори ввод:", get_cancel_kb())
-        return "LOGIN_PHONE_EXISTING"
-
-    async with _file_lock:
-        users = load_json(USERS_FILE)
-
-    found_id, found_user = None, None
-    for uid, udata in users.items():
-        if udata.get("phone") == phone:
-            found_id, found_user = uid, udata
-            break
-
-    context.user_data["phone"] = phone
-    context.user_data["login_existing_id"] = found_id or tg_id
-    context.user_data["reg_nick"] = (found_user or {}).get("nick") or (update.effective_user.first_name or f"User_{tg_id[:4]}")
-
-    if found_user and found_user.get("api_id") and found_user.get("api_hash"):
-        api_id = int(found_user["api_id"])
-        api_hash = str(found_user["api_hash"]).strip()
-        context.user_data["api_id"] = api_id
-        context.user_data["api_hash"] = api_hash
-        target_uid = found_id or tg_id
-        session_file = os.path.join(DATA_DIR, f"session_{target_uid}.session")
-        if os.path.exists(session_file):
-            await send_plain(update.message, "⏳ Проверяем сохранённую сессию...", None)
-            ok = await start_user_bot(target_uid, api_id, api_hash)
-            if ok:
-                async with _file_lock:
-                    users_w = load_json(USERS_FILE)
-                    users_w.setdefault(target_uid, {})
-                    users_w[target_uid].update({
-                        "nick": context.user_data["reg_nick"],
-                        "phone": phone,
-                        "api_id": api_id,
-                        "api_hash": api_hash,
-                        "authenticated": True,
-                    })
-                    save_json(USERS_FILE, users_w)
-                await send_photo(update.message, PHOTO_MENU, f"🎉 Вход выполнен!\n\nЮзербот для {context.user_data['reg_nick']} активен.", get_user_kb())
-                return "MENU"
-
-    await send_photo(
-        update.message,
-        PHOTO_AUTH,
-        "🔑 Шаг 2/4: API ID\n\nВведи числовой api_id с my.telegram.org:",
-        get_cancel_kb(),
-    )
-    return "LOGIN_API_ID"
-
-
-async def login_api_id(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    val = (update.message.text or "").strip()
-    if not val.isdigit() or int(val) <= 0:
-        await send_plain(update.message, "⚠️ API ID должен быть положительным числом. Повтори ввод:", get_cancel_kb())
-        return "LOGIN_API_ID"
-    context.user_data["api_id"] = int(val)
-    await send_photo(
-        update.message,
-        PHOTO_AUTH,
-        "🔑 Шаг 4/4: API Hash\n\nВведи api_hash (32 символа с my.telegram.org):",
-        get_cancel_kb(),
-    )
-    return "LOGIN_API_HASH"
-
-
-async def login_api_hash(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    tg_id = str(update.effective_user.id)
-    api_hash = (update.message.text or "").strip()
-    if not re.fullmatch(r"[0-9a-fA-F]{32}", api_hash):
-        await send_plain(update.message, "⚠️ Некорректный api_hash (нужно 32 hex-символа). Повтори ввод:", get_cancel_kb())
-        return "LOGIN_API_HASH"
-
-    phone = context.user_data.get("phone")
-    api_id = context.user_data.get("api_id")
-    if not phone or not api_id:
-        await send_photo(update.message, PHOTO_AUTH, "⚠️ Данные шагов потеряны. Начни с /start.", get_guest_kb())
-        return "MENU"
-
-    context.user_data["api_hash"] = api_hash
-    await send_plain(update.message, "⏳ Подключаемся к Telegram и запрашиваем код...", None)
-
-    target_uid = context.user_data.get("login_existing_id") or tg_id
-    try:
-        client, sent_code = await _send_code_request_safely(target_uid, phone, api_id, api_hash, context)
-        if sent_code is None:
-            return await _finish_auth(update, context, tg_id, client)
-
-        delivery = type(getattr(sent_code, "type", None)).__name__
-        await send_photo(
-            update.message,
-            PHOTO_AUTH,
-            f"📩 Код отправлен ({delivery})!\n\nВведи код подтверждения сообщением или через пин-пад ниже:",
-            get_pinpad_kb(""),
-        )
-        return "WAIT_CODE"
-    except FloodWaitError as e:
-        await _disconnect_auth_client(context)
-        await send_photo(update.message, PHOTO_AUTH, f"⏳ Telegram просит подождать {e.seconds} сек.", get_guest_kb())
-        return "MENU"
-    except PhoneNumberInvalidError:
-        await _disconnect_auth_client(context)
-        await send_photo(update.message, PHOTO_AUTH, "❌ Telegram отклонил номер телефона.", get_guest_kb())
-        return "MENU"
-    except Exception as e:
-        logger.error(f"send_code error для {tg_id}: {e}")
-        await _disconnect_auth_client(context)
-        await send_photo(update.message, PHOTO_AUTH, f"❌ Ошибка при отправке кода: {e}", get_guest_kb())
-        return "MENU"
-
-
-async def pinpad_click_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    query = update.callback_query
-    tg_id = str(query.from_user.id)
-    data = query.data
-    await query.answer()
-    entered = context.user_data.get("pin_entered", "")
-    if data == "pin_noop":
-        return "WAIT_CODE"
-    if data.startswith("pin_digit_"):
-        digit = data.split("_")[-1]
-        if len(entered) < 10:
-            entered += digit
-        context.user_data["pin_entered"] = entered
-        try:
-            await query.edit_message_reply_markup(reply_markup=get_pinpad_kb(entered))
-        except Exception:
+            with p.open("rb") as f:
+                sent = await msg.reply_photo(
+                    photo=f, caption=text, reply_markup=kb, parse_mode=None
+                )
+            if sent.photo:
+                ids[key] = sent.photo[-1].file_id
+                save_dict(DATA_DIR / "photo_ids.json", ids)
+            return
+        except BadRequest:
             pass
-        return "WAIT_CODE"
-    if data == "pin_back":
-        entered = entered[:-1]
-        context.user_data["pin_entered"] = entered
-        try:
-            await query.edit_message_reply_markup(reply_markup=get_pinpad_kb(entered))
-        except Exception:
-            pass
-        return "WAIT_CODE"
-    if data == "pin_submit":
-        if not entered:
-            await query.answer("⚠️ Введи код!", show_alert=True)
-            return "WAIT_CODE"
-        return await _do_sign_in(update, context, tg_id, entered)
-    return "WAIT_CODE"
+    return await page(update, text, kb)
 
 
-async def wait_code_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    tg_id = str(update.effective_user.id)
-    code = re.sub(r"[^0-9A-Za-z]", "", (update.message.text or "").strip())
-    if not code:
-        await send_plain(update.message, "⚠️ Введи код подтверждения из сообщения Telegram:", get_pinpad_kb(context.user_data.get("pin_entered", "")))
-        return "WAIT_CODE"
-    context.user_data["pin_entered"] = code
-    return await _do_sign_in(update, context, tg_id, code)
-
-
-async def _cleanup_failed_session(tg_id: str, context: ContextTypes.DEFAULT_TYPE):
-    await _disconnect_auth_client(context)
-    target_uid = context.user_data.get("login_existing_id") or tg_id
-    for ext in (".session", ".session-journal", ".session-wal", ".session-shm"):
-        p = os.path.join(DATA_DIR, f"session_{target_uid}{ext}")
-        if os.path.exists(p):
-            try:
-                os.remove(p)
-            except Exception:
-                pass
-    if target_uid in USER_BOTS:
-        del USER_BOTS[target_uid]
-
-
-async def _finish_auth(update, context, tg_id: str, client: TelegramClient):
-    target_uid = context.user_data.get("login_existing_id") or tg_id
-    phone = context.user_data.get("phone")
-    nick = context.user_data.get("reg_nick") or f"User_{tg_id[:4]}"
-    api_id = int(context.user_data["api_id"])
-    api_hash = str(context.user_data["api_hash"])
-
-    async with _file_lock:
-        users = load_json(USERS_FILE)
-        prev_row = users.get(target_uid, {}) if isinstance(users.get(target_uid), dict) else {}
-        users[target_uid] = {
-            **prev_row,
-            "nick": nick,
-            "phone": phone,
-            "api_id": api_id,
-            "api_hash": api_hash,
-            "authenticated": True,
-            "created_at": prev_row.get("created_at") or datetime.now().strftime("%d.%m.%Y %H:%M"),
-        }
-        save_json(USERS_FILE, users)
-
-    USER_BOTS[target_uid] = client
-    load_user_modules(client, target_uid)
-    asyncio.create_task(_run_client(target_uid, client))
-
-    context.user_data.pop("client", None)
-    context.user_data.pop("phone_code_hash", None)
-    context.user_data.pop("pin_entered", None)
-
-    msg = update.callback_query.message if update.callback_query else update.message
-    sub = load_sub(target_uid)
-    is_new = not sub.get("plan")
-    if is_new:
-        expires = (datetime.now(timezone.utc) + timedelta(days=5)).timestamp()
-        sub.update({"plan": "trial", "expires": expires, "chosen_sys": [], "chosen_mods": []})
-        save_sub(target_uid, sub)
-
-    await send_photo(
-        msg,
-        PHOTO_MENU,
-        f"🎉 Готово, {nick}!\n\nАккаунт подключён, сессия Telethon активна.",
-        get_user_kb(),
-    )
-    return "MENU"
-
-
-async def _do_sign_in(update, context, tg_id: str, code: str):
-    client = context.user_data.get("client")
-    phone_code_hash = context.user_data.get("phone_code_hash")
-    phone = context.user_data.get("phone")
-    msg = update.callback_query.message if update.callback_query else update.message
-
-    if not client or not phone_code_hash or not phone:
-        await send_photo(msg, PHOTO_AUTH, "⚠️ Попытка входа устарела. Начни заново с /start.", get_guest_kb())
-        return "MENU"
-
-    try:
-        await client.sign_in(phone=phone, code=code, phone_code_hash=phone_code_hash)
-        return await _finish_auth(update, context, tg_id, client)
-    except SessionPasswordNeededError:
-        context.user_data["awaiting_2fa"] = True
-        await send_photo(
-            msg,
-            PHOTO_AUTH,
-            "🔐 Требуется пароль 2FA\n\nВведи облачный пароль двухфакторной аутентификации:",
-            get_cancel_kb(),
-        )
-        return "WAIT_2FA"
-    except PhoneCodeInvalidError:
-        context.user_data["pin_entered"] = ""
-        await send_photo(
-            msg,
-            PHOTO_AUTH,
-            "❌ Неверный код. Введи код ещё раз сообщением или через пин-пад:",
-            get_pinpad_kb(""),
-        )
-        return "WAIT_CODE"
-    except PhoneCodeExpiredError:
-        await _cleanup_failed_session(tg_id, context)
-        await send_photo(msg, PHOTO_AUTH, "❌ Срок действия кода истёк. Начни вход заново.", get_guest_kb())
-        return "MENU"
-    except Exception as e:
-        logger.error(f"sign_in error для {tg_id}: {e}")
-        await _cleanup_failed_session(tg_id, context)
-        await send_photo(msg, PHOTO_AUTH, f"❌ Ошибка входа: {e}", get_guest_kb())
-        return "MENU"
-
-
-async def wait_2fa(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    tg_id = str(update.effective_user.id)
-    password = (update.message.text or "").strip()
-    client = context.user_data.get("client")
-    if not client:
-        await send_photo(update.message, PHOTO_AUTH, "⚠️ Сессия входа не найдена. Начни с /start.", get_guest_kb())
-        return "MENU"
-    try:
-        await client.sign_in(password=password)
-        return await _finish_auth(update, context, tg_id, client)
-    except Exception as e:
-        logger.error(f"2FA error для {tg_id}: {e}")
-        await send_plain(update.message, f"❌ Неверный пароль 2FA ({e}). Попробуй ещё раз:", get_cancel_kb())
-        return "WAIT_2FA"
-
-
-async def module_download_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    tg_id = str(update.effective_user.id)
-    code_text = ""
-    mod_name = f"module_{random.randint(1000, 9999)}"
-    if update.message.document:
-        doc = update.message.document
-        if not doc.file_name.endswith(".py"):
-            await send_plain(update.message, "❌ Принимаются только .py файлы.", get_cancel_kb())
-            return "MODULE_INSTALL"
-        mod_name = doc.file_name[:-3]
-        tg_file = await context.bot.get_file(doc.file_id)
-        raw = await tg_file.download_as_bytearray()
-        code_text = raw.decode("utf-8", errors="ignore")
-    elif update.message.text:
-        url = update.message.text.strip()
-        if url.startswith("http") and url.endswith(".py"):
-            try:
-                async with aiohttp.ClientSession() as session:
-                    async with session.get(url, timeout=aiohttp.ClientTimeout(total=10)) as resp:
-                        if resp.status == 200:
-                            code_text = await resp.text()
-                            mod_name = url.split("/")[-1][:-3]
-                        else:
-                            await send_plain(update.message, f"❌ Ошибка загрузки: HTTP {resp.status}", get_cancel_kb())
-                            return "MODULE_INSTALL"
-            except Exception as e:
-                await send_plain(update.message, f"❌ Не удалось скачать файл: {e}", get_cancel_kb())
-                return "MODULE_INSTALL"
-        else:
-            await send_plain(update.message, "❌ Отправь прямую ссылку на .py файл или прикрепи документ.", get_cancel_kb())
-            return "MODULE_INSTALL"
-    if not code_text:
-        await send_plain(update.message, "❌ Файл пуст.", get_user_kb())
-        return "MENU"
-    user_dir = os.path.join(MODULES_DIR, f"user_{tg_id}")
-    os.makedirs(user_dir, exist_ok=True)
-    with open(os.path.join(user_dir, f"{mod_name}.py"), "w", encoding="utf-8") as f:
-        f.write(code_text)
-    m_file = os.path.join(DATA_DIR, f"user_modules_{tg_id}.json")
-    async with _file_lock:
-        m_data = load_json(m_file)
-        m_data.setdefault("modules", [])
-        m_data["modules"].append({"name": mod_name, "date": datetime.now().strftime("%d.%m.%Y"), "source": "custom"})
-        save_json(m_file, m_data)
-    if tg_id in USER_BOTS:
-        async with _file_lock:
-            users = load_json(USERS_FILE)
-        u_info = users.get(tg_id, {})
-        if u_info.get("api_id") and u_info.get("api_hash"):
-            await start_user_bot(tg_id, int(u_info["api_id"]), u_info["api_hash"])
-    await send_plain(update.message, f"✅ Модуль {mod_name}.py установлен.", get_user_kb())
-    return "MENU"
-
-
-async def so2_text_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    tg_id = str(update.effective_user.id)
-    text = (update.message.text or "").strip()
-    back_kb = InlineKeyboardMarkup([[InlineKeyboardButton("◀️ Назад", callback_data="u_so2")]])
-
-    if context.user_data.get("so2_await_pass"):
-        context.user_data.pop("so2_await_pass", None)
-        if text != ADMIN_PASSWORD:
-            await send_plain(update.message, "❌ Неверный пароль.", InlineKeyboardMarkup([[InlineKeyboardButton("◀️ Назад", callback_data="u_modules_menu")]]))
-            return "MENU"
-        profile = get_so2_user(tg_id)
-        registered = bool(profile.get("so2_id"))
-        await send_plain(update.message, "🎮 Standoff 2", so2_main_kb(registered))
-        return "SO2"
-
-    step = context.user_data.get("so2_step")
-    if step == "search":
-        context.user_data.pop("so2_step", None)
-        msg = await update.message.reply_text(f"⏳ Ищу игрока {text}...")
-        result = await so2_fetch(tg_id, text)
-        await msg.edit_text(result or "❌ Игрок не найден.", reply_markup=back_kb)
-        return "SO2"
-    if step == "nick":
-        context.user_data["so2_data"]["nick"] = text
-        context.user_data["so2_step"] = "id"
-        await send_plain(update.message, "📝 Введи Standoff 2 ID:", InlineKeyboardMarkup([[InlineKeyboardButton("◀️ Отмена", callback_data="u_so2")]]))
-        return "SO2"
-    if step == "id":
-        context.user_data["so2_data"]["so2_id"] = text
-        data = context.user_data.pop("so2_data", {})
-        context.user_data.pop("so2_step", None)
-        save_so2_user(tg_id, data)
-        await send_plain(update.message, "✅ Профиль сохранён!", back_kb)
-        return "SO2"
-    return "SO2"
-
-
-async def osint_input_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    tg_id = str(update.effective_user.id)
-    text = (update.message.text or "").strip()
-    if tg_id not in OSINT_SESSIONS:
-        return "MENU"
-    sess = OSINT_SESSIONS[tg_id]
-    step = sess["step"]
-    if text.lower() == "/skip":
-        _, _, skippable = OSINT_FIELDS[step]
-        if not skippable:
-            await send_plain(update.message, "⚠️ Это поле обязательное.", _osint_required_kb())
-            return "OSINT"
-        step += 1
-    else:
-        sess["data"][OSINT_FIELDS[step][0]] = text
-        step += 1
-    if step >= len(OSINT_FIELDS):
-        tree = _osint_build_tree(sess["data"])
-        kb = InlineKeyboardMarkup([
-            [InlineKeyboardButton("🔄 Новое расследование", callback_data="u_osint")],
-            [InlineKeyboardButton("◀️ В меню", callback_data="back_main")],
-        ])
-        await send_plain(update.message, tree, kb)
-        del OSINT_SESSIONS[tg_id]
-        return "MENU"
-    sess["step"] = step
-    _, _, skippable = OSINT_FIELDS[step]
-    await send_plain(update.message, _osint_step_text(step, sess["data"]), _osint_skip_kb() if skippable else _osint_required_kb())
-    return "OSINT"
-
-
-async def unparser_password_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    tg_id = str(update.effective_user.id)
-    if tg_id not in UNPARSER_SESSIONS:
-        UNPARSER_SESSIONS[tg_id] = {"cfg": {"length": 8, "digits": True, "count": 5, "mode": "random"}, "history": [], "current_idx": -1, "running": False}
-    cfg = UNPARSER_SESSIONS[tg_id]["cfg"]
-    await send_plain(update.message, _unp_menu_text(cfg, tg_id), _unp_menu_kb(cfg, tg_id))
-    return "UNPARSER"
-
-
-async def wait_mirror_token(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    tg_id = str(update.effective_user.id)
-    token = (update.message.text or "").strip()
-    if ":" not in token or len(token) < 30:
-        await send_plain(update.message, "❌ Неверный формат токена.", InlineKeyboardMarkup([[InlineKeyboardButton("◀️ Назад", callback_data="u_partner")]]))
-        return "WAIT_MIRROR_TOKEN"
-    async with aiohttp.ClientSession() as sess:
-        async with sess.get(f"https://api.telegram.org/bot{token}/getMe") as resp:
-            data = await resp.json()
-            if not data.get("ok"):
-                await send_plain(update.message, "❌ Неверный токен бота.", InlineKeyboardMarkup([[InlineKeyboardButton("◀️ Назад", callback_data="u_partner")]]))
-                return "WAIT_MIRROR_TOKEN"
-            bot_name = data["result"].get("username", "unknown")
-    users_all = load_json(USERS_FILE)
-    partner_nick = users_all.get(tg_id, {}).get("nick", tg_id)
-    mirrors = load_mirrors()
-    mirrors[tg_id] = {"token": token, "bot_username": bot_name, "nick": partner_nick, "active": True, "created": datetime.now().strftime("%d.%m.%Y %H:%M")}
-    save_mirrors(mirrors)
-    await start_mirror_bot(tg_id, token, partner_nick)
-    await send_plain(update.message, f"✅ Зеркало @{bot_name} подключено!", get_user_kb())
-    return "MENU"
-
-
-async def wait_timenick(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    tg_id = str(update.effective_user.id)
-    text = (update.message.text or "").strip()
-    field = context.user_data.get("await_timenick")
-    cfg = _load_timenick_cfg(tg_id)
-    if field == "nick" and text:
-        cfg["nickname"] = text
-        _save_timenick_cfg(tg_id, cfg)
-    elif field == "second" and text.isdigit() and 0 <= int(text) <= 59:
-        cfg["second"] = int(text)
-        _save_timenick_cfg(tg_id, cfg)
-    elif field == "tz" and text.lstrip("-").isdigit() and -12 <= int(text) <= 14:
-        cfg["tz_offset"] = int(text)
-        _save_timenick_cfg(tg_id, cfg)
-    context.user_data.pop("await_timenick", None)
-    await _show_sysmods(update.message, tg_id, "timenick")
-    return "MENU"
-
-
-async def sonya_chat(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    await send_photo(update.message, PHOTO_SONYA_SAD, "🤖 Соня сейчас отдыхает.", get_cancel_kb())
-    return "SONYA_CHAT"
-
-
-async def cmd_set_images(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    context.user_data["setimages_step"] = 0
-    context.user_data["setimages_keys"] = ["auth", "modules", "sonya_sad", "menu"]
-    context.user_data["setimages_names"] = ["auth.jpg", "modules.jpg", "sonya_sad.jpg", "menu.jpg"]
-    await send_plain(update.message, "🖼 Отправь первое фото (auth.jpg):", None)
+async def set_images(update, context):
+    if not private_owner(update) or not admin(update.effective_user.id):
+        return ConversationHandler.END
+    context.user_data["image_idx"] = 0
+    await page(update, "Пришли фото для экрана входа. /cancel — выход.")
     return "SET_IMAGES"
 
 
-async def setimages_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if not update.message.photo:
-        await send_plain(update.message, "❌ Отправь фото.", None)
+async def receive_image(update, context):
+    if not private_owner(update) or not admin(update.effective_user.id):
+        return ConversationHandler.END
+    idx = context.user_data.get("image_idx")
+    photos = update.effective_message.photo
+    if type(idx) is not int or not 0 <= idx < len(IMAGE_KEYS):
+        return await home(update, context)
+    if not photos:
+        await page(update, "Нужно фото (не документ), или /cancel.")
         return "SET_IMAGES"
-    step = context.user_data.get("setimages_step", 0)
-    keys = context.user_data.get("setimages_keys", [])
-    names = context.user_data.get("setimages_names", [])
-    photo_ids = load_json(PHOTO_IDS_FILE)
-    photo_ids[keys[step]] = update.message.photo[-1].file_id
-    save_json(PHOTO_IDS_FILE, photo_ids)
-    step += 1
-    context.user_data["setimages_step"] = step
-    if step < len(keys):
-        await send_plain(update.message, f"✅ Сохранено. Отправь {names[step]}:", None)
-        return "SET_IMAGES"
-    await send_plain(update.message, "🎉 Все фото сохранены!", get_user_kb())
-    return "MENU"
+    p = DATA_DIR / "photo_ids.json"
+    ids = read_dict(p)
+    ids[IMAGE_KEYS[idx]] = photos[-1].file_id
+    save_dict(p, ids)
+    idx += 1
+    if idx == len(IMAGE_KEYS):
+        context.user_data.pop("image_idx", None)
+        await page(update, "Все четыре картинки сохранены.", keys(back()))
+        return MENU
+    context.user_data["image_idx"] = idx
+    await page(
+        update,
+        "Сохранено. Следующее фото: "
+        + ("вход", "модули", "Соня", "главное меню")[idx]
+        + ".",
+    )
+    return "SET_IMAGES"
 
 
-async def promo_activate(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    tg_id = str(update.effective_user.id)
-    code = (update.message.text or "").strip().upper()
-    async with _file_lock:
-        promos = load_json(PROMO_FILE)
-    if code not in promos:
-        await send_plain(update.message, "❌ Промокод не найден.", get_cancel_kb())
-        return "WAIT_PROMO_ACTIVATE"
-    promo = promos[code]
-    if tg_id in promo.get("used_by", []) or len(promo.get("used_by", [])) >= promo.get("max_uses", 1):
-        await send_plain(update.message, "⚠️ Промокод недоступен или исчерпан.", get_user_kb())
-        return "MENU"
-    plan_key = promo.get("plan", "pro")
-    days = promo.get("days", 30)
-    sub = load_sub(tg_id)
-    now_ts = datetime.now(timezone.utc).timestamp()
-    sub["plan"] = plan_key
-    sub["expires"] = max(sub.get("expires", now_ts), now_ts) + days * 86400
-    save_sub(tg_id, sub)
-    async with _file_lock:
-        promos[code]["used_by"].append(tg_id)
-        save_json(PROMO_FILE, promos)
-    await send_plain(update.message, f"✅ Промокод активирован на {days} дн.!", get_user_kb())
-    return "MENU"
+async def admin_page(update, context):
+    if not private_owner(update) or not admin(update.effective_user.id):
+        await page(
+            update,
+            "Раздел доступен только владельцу, заданному в ADMIN_TG_ID.",
+            keys(back()),
+        )
+        return MENU
+    users = read_dict(USERS_FILE)
+    refs = read_dict(DATA_DIR / "referrals.json")
+    promos = read_dict(DATA_DIR / "promocodes.json")
+    await page(
+        update,
+        f"👑 Панель владельца\n\nЗаписей аккаунтов: {len(users)}\nПроверенных подключений: {sum(POOL.active(k) for k in POOL.clients)}\nАрхив партнёрских записей: {len(refs)}\nЗаписей промокодов: {len(promos)}\n\n/addpromo pro 30 3 — выдать три одноразовых промокода на 30 дней.\n/setimages — обновить четыре изображения меню.",
+        keys(back()),
+    )
+    return MENU
 
 
-async def admin_login(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if (update.message.text or "").strip() != ADMIN_PASSWORD:
-        await send_plain(update.message, "❌ Доступ отклонён.", get_guest_kb())
-        return "MENU"
-    kb = InlineKeyboardMarkup([
-        [InlineKeyboardButton("👥 Пользователи", callback_data="a_users"), InlineKeyboardButton("🎫 Промокоды", callback_data="a_promos")],
-        [InlineKeyboardButton("🪞 Рефералы", callback_data="a_referrals")],
-        [InlineKeyboardButton("🚪 Выйти из админки", callback_data="back_main")],
-    ])
-    await send_plain(update.message, "👑 Панель администратора", kb)
-    return "ADMIN_MENU"
+async def partner_page(update):
+    uid = update.effective_user.id
+    mir = read_dict(DATA_DIR / "mirrors.json").get(str(uid), {})
+    refs = read_dict(DATA_DIR / "referrals.json")
+    total = sum(
+        isinstance(v, dict) and str(v.get("partner_id", "")) == str(uid)
+        for v in refs.values()
+    )
+    label = str(mir.get("bot_username", "—"))[:40] if isinstance(mir, dict) else "—"
+    await page(
+        update,
+        "🪞 Партнёрская программа · архив\n\nТвоё зеркало: "
+        + label
+        + f"\nПриглашено: {total}\n\nЭти записи не относятся к зачётам RubUP. Зеркала не запускаются, чужие токены в чате не принимаются.",
+        keys(back("‹ Другое", "u_other")),
+    )
 
 
-async def admin_router(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    query = update.callback_query
-    data = query.data
-    await query.answer()
-    back_admin_kb = InlineKeyboardMarkup([[InlineKeyboardButton("◀️ Назад", callback_data="back_admin")]])
-    if data == "back_admin":
-        kb = InlineKeyboardMarkup([
-            [InlineKeyboardButton("👥 Пользователи", callback_data="a_users"), InlineKeyboardButton("🎫 Промокоды", callback_data="a_promos")],
-            [InlineKeyboardButton("🪞 Рефералы", callback_data="a_referrals")],
-            [InlineKeyboardButton("🚪 Выйти из админки", callback_data="back_main")],
-        ])
-        await send_plain(query.message, "👑 Панель администратора", kb)
-        return "ADMIN_MENU"
-    if data == "a_users":
-        users = load_json(USERS_FILE)
-        lines = [f"{'🟢' if uid in USER_BOTS else '🔴'} {v.get('nick', '—')} | {v.get('phone', '—')}" for uid, v in users.items()]
-        await send_plain(query.message, "👥 Пользователи:\n\n" + ("\n".join(lines) if lines else "Пусто"), back_admin_kb)
-        return "ADMIN_MENU"
-    if data == "a_promos":
-        promos = load_json(PROMO_FILE)
-        lines = [f"• {k} — {v.get('days', '?')} дн. | {len(v.get('used_by', []))}/{v.get('max_uses', '∞')}" for k, v in promos.items()]
-        await send_plain(query.message, "🎫 Промокоды:\n\n" + "\n".join(lines), back_admin_kb)
-        return "ADMIN_MENU"
-    if data == "a_referrals":
-        mirrors = load_mirrors()
-        lines = [f"{'🟢' if pid in MIRROR_APPS else '🔴'} @{info.get('bot_username', pid)} ({info.get('nick', pid)})" for pid, info in mirrors.items()]
-        await send_plain(query.message, "🪞 Зеркала:\n\n" + ("\n".join(lines) if lines else "Нет зеркал"), back_admin_kb)
-        return "ADMIN_MENU"
-    return "ADMIN_MENU"
+async def so2_page(update):
+    uid = update.effective_user.id
+    p = DATA_DIR / "so2_users.json"
+    if not p.exists():
+        p = DATA_DIR / "so2_accounts.json"
+    row = read_dict(p).get(str(uid), {})
+    row = row if isinstance(row, dict) else {}
+    await page(
+        update,
+        "🎮 Standoff 2 · мой профиль\n\nID игрока: "
+        + str(row.get("so2_id", "не указан"))[:25]
+        + "\nНик: "
+        + str(row.get("nick", "—"))[:64]
+        + "\nGold: "
+        + str(row.get("gold", "—"))[:30]
+        + "\nСведения локальные, не от сервера игры.",
+        keys(
+            [btn("✏️ Мой ID", "so2:id"), btn("✏️ Ник", "so2:nick")],
+            [B("Открыть проверку в отдельном боте", url="https://t.me/so2checker_bot")],
+            back("‹ Модули", "u_modules_menu"),
+        ),
+    )
 
 
-async def cmd_reset_me(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    tg_id = str(update.effective_user.id)
-    await _disconnect_auth_client(context)
-    async with _file_lock:
-        users = load_json(USERS_FILE)
-        if tg_id in users:
-            del users[tg_id]
-            save_json(USERS_FILE, users)
-    for ext in (".session", ".session-journal", ".session-wal", ".session-shm"):
-        p = os.path.join(DATA_DIR, f"session_{tg_id}{ext}")
-        if os.path.exists(p):
-            try:
-                os.remove(p)
-            except Exception:
-                pass
-    if tg_id in USER_BOTS:
-        try:
-            await USER_BOTS[tg_id].disconnect()
-            del USER_BOTS[tg_id]
-        except Exception:
-            pass
-    context.user_data.clear()
-    await send_photo(update.message, PHOTO_AUTH, "🗑 Аккаунт сброшен.", get_guest_kb())
-    return "MENU"
+def promo_add(plan, days, count):
+    if (
+        plan not in ("pro", "trial", "basic")
+        or not 1 <= days <= 365
+        or not 1 <= count <= 50
+    ):
+        raise ValueError("Неверные параметры.")
+    p = DATA_DIR / "promocodes.json"
+    db = read_dict(p)
+    codes = []
+    while len(codes) < count:
+        code = secrets.token_hex(8).upper()
+        if code in db:
+            continue
+        codes.append(code)
+        db[code] = {"plan": plan, "days": days, "max_uses": 1, "used_by": []}
+    save_dict(p, db)
+    return codes
 
 
-async def cmd_addpromo(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    args = context.args or []
-    if len(args) < 3:
-        await update.message.reply_text("Использование: /addpromo <план> <дней> <количество>")
-        return "MENU"
-    plan_key = args[0].lower()
-    if plan_key not in SUB_PLANS:
-        await update.message.reply_text("❌ Неизвестный план.")
-        return "MENU"
-    days, count = int(args[1]), int(args[2])
-    async with _file_lock:
-        promos = load_json(PROMO_FILE)
-        new_codes = []
-        for _ in range(count * 10):
-            if len(new_codes) >= count:
-                break
-            code = "".join(random.choices("ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789", k=8))
-            if code not in promos:
-                promos[code] = {"plan": plan_key, "days": days, "max_uses": 1, "used_by": []}
-                new_codes.append(code)
-        save_json(PROMO_FILE, promos)
-    await update.message.reply_text("✅ Создано:\n" + "\n".join(f"`{c}`" for c in new_codes), parse_mode=ParseMode.MARKDOWN)
-    return "MENU"
+def redeem_legacy(uid, code):
+    p = DATA_DIR / "promocodes.json"
+    db = read_dict(p)
+    key = code.strip().upper()
+    rec = db.get(key)
+    if not isinstance(rec, dict) or re.fullmatch(r"PRO-[A-Z0-9]{4}", key):
+        return "Промокод не найден или был опубликован в старом исходнике."
+    plan = rec.get("plan")
+    days = rec.get("days")
+    limit = rec.get("max_uses")
+    used = rec.get("used_by", [])
+    claims = rec.get("reserved_by", [])
+    who = str(valid_id(uid))
+    if (
+        plan not in ("pro", "trial", "basic")
+        or type(days) is not int
+        or not 1 <= days <= 366
+        or type(limit) is not int
+        or limit < 1
+        or not isinstance(used, list)
+        or not isinstance(claims, list)
+    ):
+        return "Некорректная запись промокода."
+    s = sub(uid)
+    done = s.get("credited_promos", [])
+    k = _promo_key(key)
+    if not isinstance(done, list):
+        raise ValueError("Повреждён журнал подписки.")
+    if who in map(str, used):
+        return "Этот промокод уже был использован."
+    if who not in claims:
+        if len(used) + len(claims) >= limit:
+            return "Лимит использований исчерпан."
+        if expiry(s) > time.time() and s.get("plan") == "pro" and plan != "pro":
+            return "Этот промокод не заменяет действующую подписку Про."
+        claims.append(who)
+        rec["reserved_by"] = claims
+        save_dict(p, db)
+    if k not in done:
+        s["plan"] = plan
+        s["expires"] = max(time.time(), expiry(s)) + days * 86400
+        s["credited_promos"] = done + [k]
+        save_dict(wallet_path(uid), s)
+    rec["reserved_by"] = [x for x in claims if x != who]
+    rec["used_by"] = used + [who]
+    save_dict(p, db)
+    return f"✅ Подписка {plan} продлена на {days} дн."
 
 
-async def pre_checkout(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    await update.pre_checkout_query.answer(ok=True)
-
-
-async def successful_payment(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    tg_id = str(update.effective_user.id)
-    payload = update.message.successful_payment.payload
-    if not payload.startswith("sub_pro_"):
+async def names_page(update, context, d):
+    uid = update.effective_user.id
+    session = context.user_data.setdefault(
+        "namegen",
+        {
+            "cfg": {"length": 8, "digits": True, "count": 5, "mode": "random"},
+            "history": [],
+            "current_idx": -1,
+        },
+    )
+    cfg = session["cfg"]
+    hist = session["history"]
+    if cfg["mode"] == "pretty" and not _unp_is_pro(uid):
+        cfg["mode"] = "random"
+        hist.clear()
+        session["current_idx"] = -1
+    if d == "unp_info":
+        await page(
+            update,
+            "Генератор составляет идеи локально. Длина 5–32, количество 1–20. Красивые сочетания доступны с Про. Доступность не проверяется: отсутствие публичного профиля не гарантирует, что имя можно занять.",
+            keys(back("‹ Настройки", "unp_settings")),
+        )
         return
-    plan = SUB_PLANS["pro"]
-    sub = load_sub(tg_id)
-    now_ts = datetime.now(timezone.utc).timestamp()
-    sub["plan"] = "pro"
-    sub["expires"] = max(sub.get("expires", now_ts), now_ts) + plan["days"] * 86400
-    save_sub(tg_id, sub)
-    await update.message.reply_text("✅ Оплата прошла! Про подписка активирована на 30 дней.", reply_markup=get_user_kb())
-
-
-async def cryptobio_router(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    query = update.callback_query
-    tg_id = str(query.from_user.id)
-    data = query.data
-    cfg = _load_cryptobio_cfg(tg_id)
-
-    if data == "u_sysmods_cryptobio":
-        await query.message.reply_text(_cryptobio_text(tg_id), reply_markup=_cryptobio_kb(tg_id))
-        return "MENU"
-    if data == "cbio_toggle":
-        cfg["enabled"] = not cfg.get("enabled", False)
-        _save_cryptobio_cfg(tg_id, cfg)
-        await send_plain(query.message, _cryptobio_text(tg_id), _cryptobio_kb(tg_id))
-        return "MENU"
-    if data == "cbio_noop":
-        return "MENU"
-    if data.startswith("cbio_coin_"):
-        coin = data[len("cbio_coin_"):]
-        coins = cfg.get("coins", [])
-        if coin in coins:
-            coins.remove(coin)
+    if d in ("unp_generate", "unp_next", "unp_prev"):
+        idx = session["current_idx"]
+        if (
+            d == "unp_generate"
+            or (d == "unp_next" and idx + 1 >= len(hist))
+            or not hist
+        ):
+            batch = await _unp_generate(uid, cfg)
+            hist.append(batch)
+            hist[:] = hist[-15:]
+            idx = len(hist) - 1
+        elif d == "unp_prev":
+            idx = max(0, idx - 1)
         else:
-            coins.append(coin)
-        cfg["coins"] = coins
-        _save_cryptobio_cfg(tg_id, cfg)
-        await send_plain(query.message, _cryptobio_text(tg_id), _cryptobio_kb(tg_id))
-        return "MENU"
-    if data == "cbio_int_minus":
-        cfg["interval"] = max(1, cfg.get("interval", 5) - 1)
-        _save_cryptobio_cfg(tg_id, cfg)
-        await send_plain(query.message, _cryptobio_text(tg_id), _cryptobio_kb(tg_id))
-        return "MENU"
-    if data == "cbio_int_plus":
-        cfg["interval"] = min(60, cfg.get("interval", 5) + 1)
-        _save_cryptobio_cfg(tg_id, cfg)
-        await send_plain(query.message, _cryptobio_text(tg_id), _cryptobio_kb(tg_id))
-        return "MENU"
-    if data == "cbio_settext":
-        context.user_data["await_cryptobio"] = "text"
-        await query.message.reply_text("✏️ Введи текст описания (до 70 символов):")
-        return "WAIT_CRYPTOBIO"
-    if data == "cbio_now":
-        client = USER_BOTS.get(tg_id)
-        if not client:
-            await query.answer("⚠️ Юзербот не запущен!", show_alert=True)
-            return "MENU"
-        bio_text = (cfg.get("bio_text", "") or "CryptoBio")[:70]
-        await client(UpdateProfileRequest(about=bio_text))
-        await query.answer("✅ Обновлено!", show_alert=True)
-        return "MENU"
-    return "MENU"
+            idx = min(len(hist) - 1, idx + 1)
+        session["current_idx"] = idx
+        await page(
+            update,
+            "Идеи для юзернейма · "
+            + str(idx + 1)
+            + "/"
+            + str(len(hist))
+            + "\n\n"
+            + "\n".join("@" + x for x in hist[idx]),
+            _unp_result_kb(session),
+        )
+        return
+    if d == "unp_mode_pretty" and not _unp_is_pro(uid):
+        await page(
+            update,
+            "Красивые сочетания доступны с Про.",
+            keys(back("‹ Настройки", "unp_settings")),
+        )
+        return
+    if d in ("unp_len_minus", "unp_len_plus"):
+        cfg["length"] = min(
+            32, max(5, cfg["length"] + (1 if d.endswith("plus") else -1))
+        )
+    if d in ("unp_count_minus", "unp_count_plus"):
+        cfg["count"] = min(20, max(1, cfg["count"] + (1 if d.endswith("plus") else -1)))
+    if d == "unp_digits":
+        cfg["digits"] = not cfg["digits"]
+    if d in ("unp_mode_pretty", "unp_mode_random"):
+        cfg["mode"] = d.rsplit("_", 1)[1]
+    await page(update, _unp_menu_text(cfg, uid), _unp_menu_kb(cfg, uid))
 
 
-async def wait_cryptobio(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    tg_id = str(update.effective_user.id)
-    text = (update.message.text or "").strip()
-    cfg = _load_cryptobio_cfg(tg_id)
-    cfg["bio_text"] = text[:70]
-    _save_cryptobio_cfg(tg_id, cfg)
-    context.user_data.pop("await_cryptobio", None)
-    await update.message.reply_text(_cryptobio_text(tg_id), reply_markup=_cryptobio_kb(tg_id))
-    return "MENU"
+def _unp_is_pro(tg_id):
+    s = sub(tg_id)
+    return s.get("plan") == "pro" and expiry(s) > time.time()
+
+
+def btn(label, data):
+    return B(label, callback_data=data)
+
+
+def keys(*rows):
+    return KB(list(rows))
+
+
+def back(label="‹ Главное меню", where="back_main"):
+    return [btn(label, where)]
+
+
+def user_menu():
+    return keys(
+        [btn("👤 Профиль", "u_profile"), btn("💎 Подписка", "u_sub")],
+        [btn("📦 Модули", "u_modules_menu"), btn("🤖 Соня (ИИ)", "u_sonya")],
+        [btn("🎁 RubUP", "rup:home")],
+        [btn("🔧 Другое", "u_other")],
+        [
+            btn("🔄 Обновить", "u_refresh"),
+            btn("ℹ️ Инфо", "u_info"),
+            btn("⏸ Стоп", "u_logout"),
+        ],
+    )
+
+
+def guest_menu():
+    return keys(
+        [btn("🚀 Регистрация · свой аккаунт", "g_reg")],
+        [btn("🔢 PIN-пад на моём ПК", "session:desktop")],
+        [btn("🔑 Войти · моя сессия", "g_login")],
+        [btn("ℹ️ Как подключить", "session:help")],
+    )
+
+
+async def page(update, text, kb=None):
+    msg = update.effective_message
+    if not msg:
+        return
+    params = dict(reply_markup=kb, parse_mode=None, disable_web_page_preview=True)
+    if update.callback_query and msg.text:
+        try:
+            await msg.edit_text(text, **params)
+            return
+        except BadRequest as e:
+            if "message is not modified" in str(e).lower():
+                return
+    # A media message cannot be converted to a text message with editMessageText.
+    await msg.reply_text(text, **params)
+
+
+async def member_ok(update, context):
+    channel = os.environ.get("REQUIRED_CHANNEL", "@userbotcbet").strip()
+    if (
+        not channel
+        or str(update.effective_user.id) == os.environ.get("ADMIN_TG_ID", "").strip()
+    ):
+        return True
+    note = "Для доступа нужна подписка на канал " + channel + "."
+    try:
+        who = await context.bot.get_chat_member(
+            int(channel) if channel.lstrip("-").isdigit() else channel,
+            update.effective_user.id,
+        )
+        if who.status in ("creator", "administrator", "member") or (
+            who.status == "restricted" and who.is_member
+        ):
+            return True
+    except TelegramError as e:
+        LOG.warning("Проверка канала: %s", type(e).__name__)
+        note = f"Настроена обязательная подписка на {channel}, но бот не смог её проверить. Владельцу: проверь адрес канала и права бота в нём."
+    rows = [[btn("✅ Проверить", "check_sub")]]
+    if re.fullmatch(r"@[a-zA-Z0-9_]{4,32}", channel):
+        rows.insert(0, [B("📢 Открыть канал", url="https://t.me/" + channel[1:])])
+    await page(
+        update,
+        f"Панель юзербота · {VERSION}\nID {update.effective_user.id}\n\n{note}",
+        keys(*rows),
+    )
+    return False
+
+
+async def home(update, context, start_client=False):
+    if not private_owner(update):
+        return ConversationHandler.END
+    uid = update.effective_user.id
+    if not await member_ok(update, context):
+        return MENU
+    info = account_row(uid)
+    r = load_pair(uid) if not POOL.active(uid) else None
+    if r:
+        await page(update, pair_notice(r), pair_kb(uid))
+        return MENU
+    if (
+        start_client
+        and not info.get("controller_paused")
+        and info.get("authenticated") is True
+    ):
+        await POOL.ensure(uid)
+    if POOL.active(uid):
+        name = str(info.get("nick") or update.effective_user.first_name or uid)[:80]
+        await illustrated(
+            update,
+            f"🏠 Главное меню · {VERSION}\n\n{name} · ID {uid}\n🟢 Юзербот подключён. Выбери раздел:",
+            user_menu(),
+            "menu",
+        )
+    else:
+        reason = (
+            "Остановлен владельцем, файл сессии сохранён."
+            if info.get("controller_paused")
+            else POOL.why(uid)
+        )
+        await illustrated(
+            update,
+            f"👤 Панель юзербота · {VERSION}\nID {uid}\n\n{reason}\nКод входа и пароль 2FA сюда не отправляй.",
+            guest_menu(),
+            "auth",
+        )
+    return MENU
+
+
+async def cmd_start(update, context):
+    if not private_owner(update):
+        return ConversationHandler.END
+    context.user_data.clear()
+    return await home(update, context, True)
+
+
+def sub(uid):
+    return read_dict(wallet_path(uid), {"plan": None, "expires": 0})
+
+
+def expiry(s):
+    n = s.get("expires")
+    return float(n) if isinstance(n, (int, float)) and 0 < n < 32503680000 else 0
+
+
+def stars_enabled():
+    return os.environ.get("USERBOT_ENABLE_STARS", "") == "1"
+
+
+def plus_days(s, days):
+    s["plan"] = "pro"
+    s["expires"] = max(expiry(s), time.time()) + days * 86400
+    return s
+
+
+def admin(uid):
+    return os.environ.get("ADMIN_TG_ID", "").strip() == str(valid_id(uid))
+
+
+async def show_sub(update):
+    uid = update.effective_user.id
+    s = sub(uid)
+    ts = expiry(s)
+    label = (
+        {"trial": "Пробная", "pro": "Про", "basic": "Базовая"}.get(
+            s.get("plan"), "Не активна"
+        )
+        if ts > time.time()
+        else "Не активна"
+    )
+    suffix = (
+        " · до " + datetime.fromtimestamp(ts, timezone.utc).strftime("%d.%m.%Y UTC")
+        if ts > time.time()
+        else ""
+    )
+    rows = []
+    if stars_enabled():
+        rows.append([btn("Про · 30 дней · 100 ⭐", "sub_buy_pro")])
+    rows.extend([[btn("🎟 Ввести промокод", "u_entercode")], back()])
+    await page(update, "💎 Подписка\n\n" + label + suffix, keys(*rows))
+
+
+def credential_charge(uid, payload, currency, total):
+    return payload == f"sub_pro_{valid_id(uid)}" and currency == "XTR" and total == 100
+
+
+async def checkout(update, context):
+    q = update.pre_checkout_query
+    uid = q.from_user.id
+    ok = (
+        stars_enabled()
+        and POOL.active(uid)
+        and credential_charge(uid, q.invoice_payload, q.currency, q.total_amount)
+    )
+    if ok:
+        await q.answer(ok=True)
+    else:
+        await q.answer(
+            ok=False,
+            error_message="Счёт устарел или не совпадает с подпиской. Оплата не принята.",
+        )
+
+
+def credit_purchase(uid, receipt):
+    if not credential_charge(
+        uid, receipt.invoice_payload, receipt.currency, receipt.total_amount
+    ):
+        return False
+    charge = receipt.telegram_payment_charge_id
+    if not isinstance(charge, str) or not charge:
+        return False
+    # Persist charge and entitlement together. One data-volume lock protects this controller instance.
+    s = sub(uid)
+    done = s.get("credited_payments", [])
+    if not isinstance(done, list):
+        raise ValueError("Некорректный журнал платежей.")
+    if charge in done:
+        return False
+    plus_days(s, 30)
+    s["credited_payments"] = done + [charge]
+    save_dict(wallet_path(uid), s)
+    return True
+
+
+async def payment(update, context):
+    if not private_owner(update):
+        return
+    if credit_purchase(
+        update.effective_user.id, update.effective_message.successful_payment
+    ):
+        await refresh_optional(update.effective_user.id)
+        await page(
+            update,
+            "✅ Оплата подтверждена. Подписка Про продлена на 30 дней.",
+            keys(back()),
+        )
+
+
+def _promo_key(code):
+    import hashlib
+
+    return hashlib.sha256(code.strip().upper().encode("utf-8")).hexdigest()
+
+
+async def addpromo(update, context):
+    if not private_owner(update) or not admin(update.effective_user.id):
+        return
+    try:
+        plan, days, count = context.args
+        codes = promo_add(plan.lower(), int(days), int(count))
+    except (TypeError, ValueError):
+        await page(
+            update,
+            "Формат: /addpromo pro 30 3 (план, дни, количество одноразовых кодов).",
+        )
+        return
+    await page(update, "Созданы одноразовые промокоды:\n" + "\n".join(codes))
+
+
+SYS_DEFAULTS = {
+    "autoreply": {"enabled": False, "mode": "all", "style": "normal"},
+    "timenick": {"enabled": False, "nickname": "", "second": 0, "tz_offset": 3},
+    "cryptobio": {
+        "enabled": False,
+        "coins": ["TON", "SOL", "USDT"],
+        "interval": 5,
+        "bio_text": "",
+    },
+}
+SYS_TITLES = {
+    "autoreply": "Обычный автоответчик",
+    "timenick": "Ник по времени",
+    "cryptobio": "CryptoBio",
+}
+
+
+def system_entitled(uid, name):
+    if name not in ROOT_MODULES:
+        return False
+    s = sub(uid)
+    plan = s.get("plan")
+    if expiry(s) <= time.time():
+        return False
+    if plan == "pro":
+        return True
+    chosen = s.get("chosen_sys", [])
+    if plan not in ("trial", "basic") or not isinstance(chosen, list):
+        return False
+    return name in [n for n in chosen if n in ROOT_MODULES][:1]
+
+
+def system_available(name):
+    enabled = {
+        x.strip()
+        for x in os.environ.get(
+            "USERBOT_SYSTEM_MODULES", "autoreply,timenick,cryptobio"
+        ).split(",")
+    }
+    if name not in ROOT_MODULES or name not in enabled:
+        return False
+    p = BASE_DIR / (name + ".py")
+    if p.is_file() and not p.is_symlink():
+        return True
+    p = DATA_DIR / (name + ".py")
+    return (
+        name
+        in {
+            x.strip()
+            for x in os.environ.get("USERBOT_TRUST_DATA_MODULES", "").split(",")
+        }
+        and p.is_file()
+        and not p.is_symlink()
+    )
+
+
+async def refresh_optional(uid):
+    if not POOL.active(uid):
+        return
+    installed = set(POOL.extras.get(uid, {}))
+    wanted = {
+        n for n in ROOT_MODULES if system_entitled(uid, n) and system_available(n)
+    }
+    if wanted != installed:
+        await POOL.stop_one(uid)
+        await POOL.ensure(uid)
+
+
+def syscfg(name, uid):
+    result = SYS_DEFAULTS[name].copy()
+    result.update(read_dict(sys_cfg_path(name, uid)))
+    return result
+
+
+async def reload_optional(uid, name, cfg):
+    client = POOL.clients.get(uid)
+    mod = POOL.extras.get(uid, {}).get(name)
+    if not client or not mod:
+        raise ValueError("Модуль не установлен владельцем на хостинге.")
+    # One tracked long-lived task per system module. No user-provided module names or callables.
+    if not hasattr(client, "_controller_extra_tasks"):
+        client._controller_extra_tasks = {}
+    tasks = client._controller_extra_tasks
+    old = tasks.pop(name, None)
+    if old:
+        old.cancel()
+        await asyncio.gather(old, return_exceptions=True)
+    if name == "timenick":
+        off = getattr(client, "_timenick_stop", None)
+        on = getattr(client, "_timenick_start", None)
+        args = (str(uid),)
+    elif name == "cryptobio":
+        off = getattr(mod, "stop_loop", None)
+        on = getattr(mod, "start_loop", None)
+        args = (client, str(uid))
+    else:
+        return
+    if callable(off):
+        result = off(str(uid))
+        if inspect.isawaitable(result):
+            await asyncio.wait_for(result, timeout=8)
+    if cfg.get("enabled") and callable(on):
+        result = on(*args)
+        if inspect.isawaitable(result):
+            task = asyncio.ensure_future(result)
+            tasks[name] = task
+
+            def finished(t):
+                if not t.cancelled() and t.exception() is not None:
+                    LOG.warning(
+                        "Дополнение завершено: %s", type(t.exception()).__name__
+                    )
+
+            task.add_done_callback(finished)
+
+
+async def module_screen(update, name=None):
+    uid = update.effective_user.id
+    if not name:
+        rows = [
+            [
+                btn(
+                    SYS_TITLES[n]
+                    + (
+                        " · подключён"
+                        if n in POOL.extras.get(uid, {})
+                        else " · нет файла/доступа"
+                    ),
+                    "mod:" + n,
+                )
+            ]
+            for n in sorted(ROOT_MODULES)
+        ]
+        rows.extend(
+            [
+                [btn("🎁 RubUP", "rup:home"), btn("🎲 Юзернеймы", "u_unparser")],
+                [btn("🎮 Standoff 2", "u_so2")],
+                back(),
+            ]
+        )
+        await illustrated(
+            update,
+            "📦 Модули\n\nRubUP встроен. Остальные системные модули подключает владелец из каталога проекта. Python-файлы из чата не запускаются.",
+            keys(*rows),
+            "modules",
+        )
+        return
+    if name not in ROOT_MODULES:
+        return
+    if system_available(name) and not system_entitled(uid, name):
+        s = sub(uid)
+        chosen = s.get("chosen_sys", [])
+        rows = []
+        if (
+            s.get("plan") in ("trial", "basic")
+            and expiry(s) > time.time()
+            and isinstance(chosen, list)
+            and not any(x in ROOT_MODULES for x in chosen)
+        ):
+            rows.append([btn("Выбрать модуль для моей подписки", "choose:" + name)])
+        rows.extend([[btn("💎 Подписка", "u_sub")], back("‹ Модули", "u_modules_menu")])
+        await page(
+            update,
+            "Пробная подписка позволяет выбрать один системный модуль; Про открывает все установленные модули. На RubUP этот выбор не влияет.",
+            keys(*rows),
+        )
+        return
+    if name not in POOL.extras.get(uid, {}):
+        await page(
+            update,
+            SYS_TITLES[name]
+            + " не подключён. Проверь файл в каталоге проекта и USERBOT_SYSTEM_MODULES. Для старого файла в data требуется разрешение USERBOT_TRUST_DATA_MODULES. Настройки не удаляются.",
+            keys(back("‹ Модули", "u_modules_menu")),
+        )
+        return
+    cfg = syscfg(name, uid)
+    on = bool(cfg["enabled"])
+    rows = [
+        [btn("⏹ Выключить" if on else "▶️ Включить", f"mod:{name}:set:{0 if on else 1}")]
+    ]
+    more = ""
+    if name == "autoreply":
+        more = f"Режим: {cfg['mode']} · стиль: {cfg['style']}\nНе включай два автоответчика на один чат."
+        rows += [
+            [
+                btn("Сменить режим", f"mod:{name}:mode"),
+                btn("Сменить стиль", f"mod:{name}:style"),
+            ]
+        ]
+    elif name == "timenick":
+        more = f"Имя: {str(cfg['nickname'])[:64]} · UTC{cfg['tz_offset']} · секунда {cfg['second']}"
+        rows += [
+            [
+                btn("Имя", "mod:timenick:nickname"),
+                btn("UTC", "mod:timenick:tz_offset"),
+                btn("Секунда", "mod:timenick:second"),
+            ]
+        ]
+    else:
+        more = f"Текст: {str(cfg['bio_text'])[:70]}\nМонеты: {', '.join(str(x) for x in cfg['coins'])}\nИнтервал: {cfg['interval']} мин."
+        rows += [
+            [
+                btn("Текст bio", "mod:cryptobio:bio_text"),
+                btn("Интервал", "mod:cryptobio:interval"),
+            ],
+            [btn(x, "mod:cryptobio:coin:" + x) for x in ("TON", "SOL", "USDT")],
+        ]
+    rows.append(back("‹ Модули", "u_modules_menu"))
+    await page(
+        update,
+        SYS_TITLES[name] + " · " + ("включён" if on else "выключен") + "\n" + more,
+        keys(*rows),
+    )
+
+
+async def editor(update, context):
+    if not private_owner(update) or not is_user_authorized(update.effective_user.id):
+        return await home(update, context)
+    uid = update.effective_user.id
+    msg = update.effective_message
+    text = (msg.text or "").strip()
+    field = context.user_data.get("edit")
+    if field == "promo":
+        if len(text) > 100:
+            await page(update, "Слишком длинный промокод.", keys(back()))
+            return "TEXT_EDIT"
+        context.user_data.pop("edit", None)
+        result = redeem_legacy(uid, text)
+        if result.startswith("✅"):
+            await refresh_optional(uid)
+        await page(update, result, keys(back()))
+        return MENU
+    if field in ("so2_id", "so2_nick"):
+        if (field == "so2_id" and not re.fullmatch(r"[0-9]{1,20}", text)) or (
+            field == "so2_nick" and not 1 <= len(text) <= 50
+        ):
+            await page(
+                update,
+                "Нужен числовой ID игры или ник до 50 символов.",
+                keys(back("‹ Профиль игры", "u_so2")),
+            )
+            return "TEXT_EDIT"
+        p = DATA_DIR / "so2_users.json"
+        db = read_dict(p) if p.exists() else read_dict(DATA_DIR / "so2_accounts.json")
+        row = db.get(str(uid), {})
+        row = row if isinstance(row, dict) else {}
+        row["so2_id" if field == "so2_id" else "nick"] = text
+        db[str(uid)] = row
+        save_dict(p, db)
+        context.user_data.pop("edit", None)
+        await so2_page(update)
+        return MENU
+    if field == "nickname":
+        if not 1 <= len(text) <= 50:
+            await page(update, "От 1 до 50 символов.", keys(back()))
+            return "TEXT_EDIT"
+        all_users = read_dict(USERS_FILE)
+        entry = all_users.get(str(uid), {})
+        entry["nick"] = text
+        all_users[str(uid)] = entry
+        save_dict(USERS_FILE, all_users)
+        context.user_data.pop("edit", None)
+        return await home(update, context)
+    if (
+        not isinstance(field, tuple)
+        or len(field) != 2
+        or field[0] not in POOL.extras.get(uid, {})
+    ):
+        return await home(update, context)
+    n, key = field
+    cfg = syscfg(n, uid)
+    choices = {
+        ("timenick", "second"): (0, 59),
+        ("timenick", "tz_offset"): (-12, 14),
+        ("cryptobio", "interval"): (1, 60),
+    }
+    if (n, key) in choices:
+        lower, upper = choices[n, key]
+        if not re.fullmatch(r"-?\d{1,3}", text) or not lower <= int(text) <= upper:
+            await page(
+                update,
+                f"Нужно целое число от {lower} до {upper}.",
+                keys(back("‹ Назад", "mod:" + n)),
+            )
+            return "TEXT_EDIT"
+        cfg[key] = int(text)
+    elif (n, key) in {("timenick", "nickname"), ("cryptobio", "bio_text")}:
+        if not 1 <= len(text) <= 60:
+            await page(
+                update, "От 1 до 60 символов.", keys(back("‹ Назад", "mod:" + n))
+            )
+            return "TEXT_EDIT"
+        cfg[key] = text
+    else:
+        return await home(update, context)
+    context.user_data.pop("edit", None)
+    save_dict(sys_cfg_path(n, uid), cfg)
+    if cfg["enabled"]:
+        await reload_optional(uid, n, cfg)
+    await module_screen(update, n)
+    return MENU
+
+
+async def menu_router(update, context):
+    q = update.callback_query
+    try:
+        await q.answer()
+    except BadRequest as e:
+        if not any(
+            x in str(e).lower()
+            for x in ("too old", "query id is invalid", "timeout expired")
+        ):
+            raise
+    if not private_owner(update):
+        return ConversationHandler.END
+    uid = update.effective_user.id
+    d = q.data
+    if not isinstance(d, str):
+        return await home(update, context)
+    if d in ("check_sub", "back_main"):
+        context.user_data.pop("edit", None)
+        context.user_data.pop("owner_link_label", None)
+        return await home(update, context, d == "check_sub")
+    if d in ("g_admin", "back_admin", "a_users", "a_promos", "a_referrals"):
+        return await admin_page(update, context)
+    if d == "session:desktop":
+        context.user_data.pop("owner_link_label", None)
+        if not await member_ok(update, context):
+            return MENU
+        pending = load_pair(uid)
+        if pending:
+            await page(
+                update,
+                "На сервере уже начат вход. Заверши его или отмени до запуска отдельного мастера.\n\n"
+                + pair_notice(pending),
+                pair_kb(uid),
+            )
+            return MENU
+        await page(
+            update,
+            f"🔢 PIN-пад на личном ПК · ID {uid}\n\nСкачай этот же main.py на свой компьютер. Нужен Python 3.11 с Tkinter. Если библиотеки не установлены, один раз выполни на ПК:\npython -m pip install Telethon==1.36.0 python-telegram-bot==20.8\n\nЗатем в папке с main.py:\npython main.py --login-window --owner-id {uid}\n\nВ окне введи ник, свой международный номер и API приложения. Мастер покажет способ доставки Telegram. Цифры — кнопками в окне, слово/фраза и 2FA — с клавиатуры. В этот чат ничего подтверждающего не отправляй. Нажатие этой кнопки само по себе код не запрашивает.\n\nСессия появится на ПК, не на BotHost. Для переноса понадобится закрытый доступ к постоянному data хостинга. Если его нет, используй «Регистрация» с секретами на самом хостинге.",
+            guest_menu(),
+        )
+        return MENU
+    if d == "session:help":
+        await page(
+            update,
+            f"🔑 Свой аккаунт · ID {uid}\n\nУже есть сессия — нажми «Войти». Новая привязка — «Регистрация» из того аккаунта, который подключаешь. Для входа не нужен список RubUP. Для запросов Telegram нужна пара TG_API_ID и TG_API_HASH на сервере. Бот покажет куда Telegram направил код. Ввод секрета — только в панели своего сервера; терминал не обязателен. Для цифровой клавиатуры выбери «PIN-пад на моём ПК»; этот режим не запускается в Telegram или на BotHost.",
+            guest_menu(),
+        )
+        return MENU
+    if d == "g_reg" or d.startswith("auth:"):
+        try:
+            if d == "g_reg":
+                return await ask_nickname(update, context)
+            active = load_pair(uid)
+            if not active:
+                raise LinkProblem(
+                    "Активной попытки больше нет. Новый код не запрашивался."
+                )
+            expected = ":" + active["tag"] + ":" + active["phase"]
+            if d not in ("auth:cancel" + expected, "auth:continue" + expected):
+                await page(
+                    update,
+                    "Это кнопка другой попытки. Ничего не отправлено.\n\n"
+                    + pair_notice(active),
+                    pair_kb(uid),
+                )
+                return MENU
+            if d.startswith("auth:cancel:"):
+                async with POOL.locks.setdefault(uid, asyncio.Lock()):
+                    purge_candidate(uid)
+                await page(
+                    update,
+                    "Попытка отменена. Прежняя сессия не удалена. Удали временные TG_LOGIN_* из настроек хостинга.",
+                    guest_menu(),
+                )
+                return MENU
+            if not await member_ok(update, context):
+                return MENU
+            message, pending = await complete_pair(uid)
+            await page(update, message, pair_kb(uid) if pending else keys(back()))
+            return MENU
+        except (
+            LinkProblem,
+            errors.RPCError,
+            OSError,
+            sqlite3.Error,
+            RuntimeError,
+            ValueError,
+        ) as e:
+            await page(
+                update,
+                cli_explanation(e),
+                pair_kb(uid) if load_pair(uid) else guest_menu(),
+            )
+            return MENU
+    if d in ("session:start", "u_refresh", "g_login"):
+        if load_pair(uid):
+            return await home(update, context)
+        if not await member_ok(update, context):
+            return MENU
+        ok = await POOL.ensure(uid, resume=True)
+        if ok:
+            users = read_dict(USERS_FILE)
+            r = users.get(str(uid), {})
+            if isinstance(r, dict) and r.get("controller_paused"):
+                r["controller_paused"] = False
+                save_dict(USERS_FILE, users)
+        return await home(update, context)
+    if not is_user_authorized(uid):
+        return await home(update, context)
+    if d.startswith("rup:"):
+        return await RUBUP_BUTTON(update, context, DATA_DIR, is_user_authorized)
+    if d == "u_profile":
+        row = account_row(uid)
+        await page(
+            update,
+            f"👤 Профиль\nID: {uid}\nИмя в панели: {str(row.get('nick') or update.effective_user.first_name or uid)[:80]}\nСессия: проверена по Telegram ID.",
+            keys([btn("✏️ Имя в панели", "profile:name")], back()),
+        )
+    elif d == "profile:name":
+        context.user_data["edit"] = "nickname"
+        await page(update, "Введи имя для панели (до 50 символов).", keys(back()))
+        return "TEXT_EDIT"
+    elif d in ("u_modules_menu", "u_modules", "u_sysmods"):
+        await module_screen(update)
+    elif d.startswith("choose:"):
+        name = d.partition(":")[2]
+        s = sub(uid)
+        chosen = s.get("chosen_sys", [])
+        if (
+            system_available(name)
+            and s.get("plan") in ("trial", "basic")
+            and expiry(s) > time.time()
+            and isinstance(chosen, list)
+            and not any(x in ROOT_MODULES for x in chosen)
+        ):
+            s["chosen_sys"] = [name]
+            save_dict(wallet_path(uid), s)
+            await refresh_optional(uid)
+        await module_screen(update, name)
+    elif d.startswith("mod:"):
+        parts = d.split(":")
+        n = parts[1] if len(parts) > 1 else ""
+        if n not in ROOT_MODULES:
+            return await home(update, context)
+        if len(parts) > 2 and not system_entitled(uid, n):
+            await module_screen(update, n)
+            return MENU
+        if len(parts) > 2 and n in POOL.extras.get(uid, {}):
+            cfg = syscfg(n, uid)
+            op = parts[2]
+            if op == "set" and len(parts) == 4 and parts[3] in ("0", "1"):
+                if n == "timenick" and parts[3] == "1" and not cfg["nickname"]:
+                    await page(
+                        update, "Сначала задай имя.", keys(back("‹ Назад", "mod:" + n))
+                    )
+                    return MENU
+                cfg["enabled"] = parts[3] == "1"
+            elif n == "autoreply" and op in ("mode", "style"):
+                vals = (
+                    ["all", "contacts", "non_contacts"]
+                    if op == "mode"
+                    else ["normal", "official", "bold"]
+                )
+                old = cfg.get(op)
+                cfg[op] = (
+                    vals[(vals.index(old) + 1) % len(vals)] if old in vals else vals[0]
+                )
+            elif (
+                n == "cryptobio"
+                and op == "coin"
+                and len(parts) == 4
+                and parts[3] in ("TON", "SOL", "USDT")
+            ):
+                coins = list(cfg["coins"])
+                c = parts[3]
+                cfg["coins"] = (
+                    [x for x in coins if x != c] if c in coins else coins + [c]
+                )
+            elif (n, op) in {
+                ("timenick", "nickname"),
+                ("timenick", "tz_offset"),
+                ("timenick", "second"),
+                ("cryptobio", "bio_text"),
+                ("cryptobio", "interval"),
+            }:
+                context.user_data["edit"] = (n, op)
+                await page(
+                    update,
+                    "Пришли новое значение одним сообщением.",
+                    keys(back("‹ Назад", "mod:" + n)),
+                )
+                return "TEXT_EDIT"
+            else:
+                await module_screen(update, n)
+                return MENU
+            save_dict(sys_cfg_path(n, uid), cfg)
+            await reload_optional(uid, n, cfg)
+        await module_screen(update, n)
+    elif d == "u_unparser" or d.startswith("unp_"):
+        await names_page(update, context, d)
+    elif d == "u_sub":
+        await show_sub(update)
+    elif d == "sub_buy_pro":
+        if not stars_enabled():
+            await show_sub(update)
+            return MENU
+        await context.bot.send_invoice(
+            chat_id=uid,
+            title="Про · UserBot",
+            description="Подписка Про на 30 дней",
+            payload=f"sub_pro_{uid}",
+            provider_token="",
+            currency="XTR",
+            prices=[LabeledPrice("Про · 30 дней", 100)],
+        )
+    elif d == "u_entercode":
+        context.user_data["edit"] = "promo"
+        await page(
+            update,
+            "Введи промокод администратора. Это не код входа в Telegram.",
+            keys(back()),
+        )
+        return "TEXT_EDIT"
+    elif d == "u_sonya":
+        await illustrated(
+            update, "🤖 Соня сейчас не на связи.", keys(back()), "sonya_sad"
+        )
+    elif d in ("u_so2", "u_so2_enter", "so2_myprofile"):
+        await so2_page(update)
+    elif d in ("so2:id", "so2:nick"):
+        context.user_data["edit"] = "so2_id" if d.endswith(":id") else "so2_nick"
+        await page(
+            update,
+            "Введи свой ID игры (только цифры)."
+            if d.endswith(":id")
+            else "Введи свой игровой ник.",
+            keys(back("‹ Назад", "u_so2")),
+        )
+        return "TEXT_EDIT"
+    elif d in ("u_partner", "partner_stats"):
+        await partner_page(update)
+    elif d == "u_info":
+        await page(
+            update,
+            f"UserBot | Ru · сборка {VERSION}\nTelethon 1.36 · RubUP встроен, настройки раздельно по ID. Данные хранятся на твоём сервере. /admin — раздел владельца.",
+            keys(back()),
+        )
+    elif d == "u_other":
+        await page(
+            update,
+            "🔧 Другое",
+            keys(
+                [btn("🪞 Партнёры · архив", "u_partner")],
+                [btn("🎲 Юзернеймы", "u_unparser"), btn("🎟 Промокод", "u_entercode")],
+                back(),
+            ),
+        )
+    elif d == "u_logout":
+        await page(
+            update,
+            "Остановить юзербот? Сессия и настройки останутся на диске.",
+            keys([btn("Да, остановить", "session:pause")], back()),
+        )
+    elif d == "session:pause":
+        users = read_dict(USERS_FILE)
+        r = users.get(str(uid), {})
+        r["controller_paused"] = True
+        users[str(uid)] = r
+        save_dict(USERS_FILE, users)
+        await POOL.stop_one(uid)
+        return await home(update, context)
+    else:
+        await page(
+            update,
+            "Эта кнопка из старой версии. Открой актуальное меню через /start.",
+            keys(back()),
+        )
+    return MENU
+
+
+async def sweep_pairs():
+    root = DATA_DIR / ".owner-link"
+    if not root.is_dir() or root.is_symlink():
+        return
+    for d in root.iterdir():
+        if (
+            not re.fullmatch(r"[1-9][0-9]{0,17}", d.name)
+            or not d.is_dir()
+            or d.is_symlink()
+        ):
+            continue
+        uid = int(d.name)
+        async with POOL.locks.setdefault(uid, asyncio.Lock()):
+            try:
+                if not load_pair(uid):
+                    purge_candidate(uid)
+            except (ValueError, OSError, LinkProblem) as e:
+                LOG.warning("Проверка временной привязки: %s", type(e).__name__)
+
+
+async def tidy_links():
+    while True:
+        await asyncio.sleep(60)
+        try:
+            await sweep_pairs()
+            # Stop expired paid modules without altering any stored configurations.
+            for uid, mods in list(POOL.extras.items()):
+                if mods and any(not system_entitled(uid, n) for n in mods):
+                    await refresh_optional(uid)
+        except (ValueError, OSError) as e:
+            LOG.warning("Очистка временных привязок: %s", type(e).__name__)
+
+
+async def bootstrap_all():
+    await sweep_pairs()
+    await POOL.boot()
+
+
+async def post_init(app):
+    POOL.closing = False
+    POOL.sweeper = asyncio.create_task(tidy_links(), name="owner-link-expiration")
+    POOL.bootstrap = asyncio.create_task(bootstrap_all(), name="load-linked-sessions")
+
+    def boot_result(t):
+        if not t.cancelled() and t.exception() is not None:
+            LOG.error(
+                "Не все сессии удалось загрузить: %s", type(t.exception()).__name__
+            )
+
+    POOL.bootstrap.add_done_callback(boot_result)
+    LOG.info(
+        "Панель запущена. Версия: %s; регистрация не требует списка RubUP.", VERSION
+    )
+
+
+async def reset_request(update, context):
+    if not private_owner(update):
+        return ConversationHandler.END
+    context.user_data.clear()
+    uid = update.effective_user.id
+    if POOL.active(uid):
+        await page(
+            update,
+            "Остановить сессию без удаления файла? Повторный вход останется доступен.",
+            keys([btn("Остановить", "session:pause")], back()),
+        )
+    elif load_pair(uid):
+        await page(
+            update,
+            "Отменить текущую попытку? Старая сессия не удаляется.",
+            pair_kb(uid),
+        )
+    else:
+        return await home(update, context)
+    return MENU
+
+
+async def post_stop(app):
+    await POOL.close()
+
+
+async def handle_error(update, context):
+    LOG.error("Обработчик завершён с ошибкой: %s", type(context.error).__name__)
+    if getattr(update, "effective_message", None) is not None and private_owner(update):
+        try:
+            await update.effective_message.reply_text(
+                "Операция не завершена. Проверь настройки и доступ на запись к data, затем /start. Секреты и полные логи не присылай."
+            )
+        except TelegramError:
+            pass
+
+
+async def cancel(update, context):
+    if private_owner(update):
+        uid = update.effective_user.id
+        if pair_dir(uid).is_dir():
+            async with POOL.locks.setdefault(uid, asyncio.Lock()):
+                purge_candidate(uid)
+        context.user_data.pop("edit", None)
+        context.user_data.pop("owner_link_label", None)
+        await update.effective_message.reply_text(
+            "Ввод отменён. Файл сессии не удалён.", reply_markup=ReplyKeyboardRemove()
+        )
+    return await home(update, context)
+
+
+class PollingUpdater(Updater):
+    # python-telegram-bot 20.8 assigns this attribute but omits its slot.
+    # Python 3.13 no longer provides a __dict__ via typing.AsyncContextManager.
+    # A local subclass works with the pinned release; no change to the installed library.
+    __slots__ = ("_Updater__polling_cleanup_cb",)
+
+
+def build_app(token, *, bot=None):
+    updater = PollingUpdater(
+        bot if bot is not None else ExtBot(token=token), asyncio.Queue()
+    )
+    app = (
+        ApplicationBuilder()
+        .updater(updater)
+        .concurrent_updates(False)
+        .post_init(post_init)
+        .post_stop(post_stop)
+        .post_shutdown(post_stop)
+        .build()
+    )
+    with warnings.catch_warnings():
+        warnings.filterwarnings(
+            "ignore",
+            message="If 'per_message=False', 'CallbackQueryHandler' will not be tracked.*",
+            category=PTBUserWarning,
+        )
+        conv = ConversationHandler(
+            entry_points=[
+                CommandHandler("start", cmd_start),
+                CommandHandler("reset_me", reset_request),
+                CommandHandler("setimages", set_images),
+                CommandHandler("admin", admin_page),
+                # Recover buttons after a host restart; menu_router checks the caller and the current operation.
+                CallbackQueryHandler(menu_router),
+            ],
+            states={
+                MENU: [CallbackQueryHandler(menu_router)],
+                "OWN_NICK": [
+                    CallbackQueryHandler(menu_router),
+                    MessageHandler(
+                        filters.ChatType.PRIVATE & ~filters.COMMAND, receive_nickname
+                    ),
+                ],
+                "OWN_CONTACT": [
+                    CallbackQueryHandler(menu_router),
+                    MessageHandler(
+                        filters.ChatType.PRIVATE & filters.CONTACT, receive_contact
+                    ),
+                    MessageHandler(
+                        filters.ChatType.PRIVATE & filters.TEXT & ~filters.COMMAND,
+                        not_contact,
+                    ),
+                ],
+                "SET_IMAGES": [
+                    CallbackQueryHandler(menu_router),
+                    MessageHandler(
+                        filters.ChatType.PRIVATE
+                        & (filters.PHOTO | filters.TEXT)
+                        & ~filters.COMMAND,
+                        receive_image,
+                    ),
+                ],
+                "TEXT_EDIT": [
+                    CallbackQueryHandler(menu_router),
+                    MessageHandler(
+                        filters.ChatType.PRIVATE & filters.TEXT & ~filters.COMMAND,
+                        editor,
+                    ),
+                ],
+                **RUBUP_STATES(menu_router, DATA_DIR, is_user_authorized),
+            },
+            fallbacks=[
+                CommandHandler("cancel", cancel),
+                CallbackQueryHandler(menu_router),
+            ],
+            allow_reentry=True,
+            per_message=False,
+            per_chat=True,
+            per_user=True,
+        )
+    app.add_handler(PreCheckoutQueryHandler(checkout), group=-1)
+    app.add_handler(MessageHandler(filters.SUCCESSFUL_PAYMENT, payment), group=-1)
+    app.add_handler(CommandHandler("addpromo", addpromo), group=-1)
+    app.add_handler(conv)
+    app.add_error_handler(handle_error)
+    return app
+
+
+# Локальный мастер не поднимает сервер, не публикует веб-формы и не читает сообщения Bot API.
+# Эти методы вызываются только интерактивным окном на личном компьютере.
+def local_data_home():
+    if override := os.environ.get("USERBOT_DATA_DIR", "").strip():
+        return Path(override).expanduser().resolve()
+    if os.name == "nt" and os.environ.get("LOCALAPPDATA"):
+        return Path(os.environ["LOCALAPPDATA"]) / "UserBotRubUP" / "data"
+    return Path.home() / ".userbot-rubup" / "data"
+
+
+def local_app_path(uid):
+    return DATA_DIR / f"owner_app_{valid_id(uid)}.json"
+
+
+def read_local_app(uid):
+    p = local_app_path(uid)
+    if p.is_symlink():
+        raise LinkProblem("Недопустимая ссылка вместо файла настроек приложения.")
+    try:
+        size = p.stat().st_size
+        if not p.is_file() or not 0 < size <= 8192:
+            raise LinkProblem("Локальный файл настроек приложения повреждён.")
+    except FileNotFoundError:
+        return {}
+    try:
+        record = read_dict(p)
+    except (ValueError, UnicodeError):
+        raise LinkProblem(
+            "Локальный файл настроек приложения не читается. Он не был изменён."
+        ) from None
+    if (
+        type(record.get("schema")) is not int
+        or record.get("schema") != 1
+        or type(record.get("owner_id")) is not int
+        or record.get("owner_id") != valid_id(uid)
+        or not api_pair(record.get("api_id"), record.get("api_hash"))
+    ):
+        raise LinkProblem(
+            "Файл настроек приложения повреждён или относится к другому ID. Проверь имя и источник файла."
+        )
+    if "nick" in record:
+        valid_nickname(record["nick"])
+    return record
+
+
+def local_pair_input(uid, api_text, hash_text):
+    if not str(api_text).strip() and not str(hash_text).strip():
+        try:
+            info = account_row(uid)
+        except (ValueError, UnicodeError):
+            raise LinkProblem(
+                "Не удалось прочитать локальный users.json. Файл не изменён."
+            ) from None
+        try:
+            return credentials(info, uid=uid)
+        except ValueError:
+            raise LinkProblem(
+                "На этом ПК нет готовой пары. Введи оба значения со страницы my.telegram.org/apps: App api_id и App api_hash."
+            ) from None
+    pair = api_pair(api_text, hash_text)
+    if pair is None:
+        raise LinkProblem(
+            "Введи полную пару ОДНОГО приложения: числовой API ID и API Hash из 32 шестнадцатеричных символов. Либо оставь оба поля пустыми, если пара уже задана на этом ПК."
+        )
+    return pair
+
+
+class DesktopPair:
+    """One foreground authorization, one owner, one local file. No bot or network control interface."""
+
+    def __init__(self):
+        self.stage = "setup"
+        self.uid = None
+        self.nick = None
+        self.phone = ""
+        self.api = None
+        self.secret = ""
+        self.channel = ""
+        self.challenge = ""
+        self.code_len = None
+        self.cl = None
+        self.tmp = None
+        self.candidate = None
+        self.old_stamp = None
+        self.me = None
+        self.fresh_auth = False
+        self.submitted = False
+        self.tries = 0
+        self.deadline = 0
+        self.committed = False
+
+    def _owner_ok(self, me):
+        if not me or getattr(me, "bot", True) or me.id != self.uid:
+            raise LinkProblem(
+                "Telegram подтвердил другой ID. Ничего не привязано. Возьми ID из /start именно подключаемого аккаунта."
+            )
+        known = getattr(me, "phone", None)
+        if known and iso_phone(known) != self.phone:
+            raise LinkProblem(
+                "Номер своего аккаунта не совпал с подтверждённым Telegram. Ничего не привязано."
+            )
+
+    async def start(self, uid, nickname, phone, api_text, hash_text):
+        if self.stage != "setup":
+            raise LinkProblem("Этот вход уже начат. Новый код не запрашивался.")
+        self.uid = valid_id(uid)
+        self.nick = valid_nickname(nickname)
+        self.phone = iso_phone(phone)
+        self.api, self.secret = local_pair_input(self.uid, api_text, hash_text)
+        if load_pair(self.uid):
+            raise LinkProblem(
+                "В этом каталоге уже есть незавершённый вход из бота. Сначала заверши его или нажми /cancel в боте."
+            )
+        target = session_path(self.uid)
+        if target.is_symlink():
+            raise LinkProblem(
+                "Вместо сессии найдена символическая ссылка. Привязка остановлена."
+            )
+        self.stage = "checking"
+        if target.exists():
+            if not target.is_file():
+                raise LinkProblem("Путь сессии занят не файлом.")
+            # Probe an existing account using its recorded app pair, if available. A fresh
+            # value typed into the wizard must not silently replace a working pair.
+            info = account_row(self.uid)
+            try:
+                probe_pair = credentials(info, uid=self.uid)
+            except ValueError:
+                probe_pair = (self.api, self.secret)
+            old = live_client(target, *probe_pair)
+            try:
+                await asyncio.wait_for(old.connect(), 20)
+                try:
+                    await asyncio.wait_for(old(functions.updates.GetStateRequest()), 16)
+                except errors.UnauthorizedError:
+                    pass
+                else:
+                    me = await asyncio.wait_for(old.get_me(), 16)
+                    self._owner_ok(me)
+                    self.me = me
+                    self.api, self.secret = probe_pair
+            finally:
+                await disconnect_safely(old, strict=True)
+        self.old_stamp = file_stamp(target)
+        if self.me is not None:
+            self.stage = "confirm"
+            return "Эта сессия уже авторизована и принадлежит тебе. Новый код не запрашивался."
+        delay = cooldown(self.uid)
+        if delay:
+            raise LinkProblem(
+                f"Перед новым запросом подожди {delay} с. Ничего не отправлено."
+            )
+        # Fail before issuing a challenge if existing registry files are unreadable.
+        account_row(self.uid)
+        read_local_app(self.uid)
+        self.tmp = tempfile.TemporaryDirectory(prefix=".owner-desktop-", dir=DATA_DIR)
+        self.candidate = Path(self.tmp.name) / "current.session"
+        self.cl = live_client(self.candidate, self.api, self.secret)
+        await asyncio.wait_for(self.cl.connect(), 20)
+        reserve_new_request(self.uid)
+        put_cooldown(self.uid, 75)
+        try:
+            sent = await asyncio.wait_for(self.cl.send_code_request(self.phone), 40)
+        except errors.FloodWaitError as ex:
+            put_cooldown(self.uid, ex.seconds)
+            raise
+        self.channel = type(getattr(sent, "type", None)).__name__
+        n = getattr(getattr(sent, "type", None), "length", None)
+        self.code_len = n if type(n) is int and 1 <= n <= 64 else None
+        self.challenge = getattr(sent, "phone_code_hash", None)
+        if self.channel not in DELIVERY_HELP or not self.challenge:
+            raise LinkProblem(
+                f"Telegram выбрал {self.channel}. Мастер не поддерживает этот способ; новый запрос автоматически не выполнялся."
+            )
+        self.deadline = time.monotonic() + PAIR_TTL
+        self.stage = "code"
+        return DELIVERY_HELP[self.channel]
+
+    async def verify(self, value):
+        if self.stage not in ("code", "password") or self.cl is None:
+            raise LinkProblem("Нет активной попытки входа.")
+        if time.monotonic() >= self.deadline:
+            raise LinkProblem(
+                "Окно подтверждения истекло. Старый код использовать нельзя."
+            )
+        phase = self.stage
+        if phase == "code":
+            value = value.strip()
+        if not value or len(value) > (256 if phase == "code" else 1024):
+            return "Введи значение для текущего шага. Оно не должно быть пустым."
+        self.submitted = True
+        try:
+            if phase == "code":
+                await asyncio.wait_for(
+                    submit_owner_code(
+                        self.cl, self.phone, self.channel, self.challenge, value
+                    ),
+                    35,
+                )
+            else:
+                await asyncio.wait_for(self.cl.sign_in(password=value), 35)
+        except errors.SessionPasswordNeededError:
+            if phase != "code":
+                raise
+            self.challenge = ""
+            self.stage = "password"
+            self.tries = 0
+            return "Код принят. Telegram требует облачный пароль этого аккаунта."
+        except (
+            errors.PhoneCodeInvalidError,
+            errors.CodeInvalidError,
+            errors.PasswordHashInvalidError,
+        ):
+            self.tries += 1
+            if self.tries >= 2:
+                raise LinkProblem(
+                    "Telegram дважды отклонил подтверждение. Попытка закрыта. Старая сессия осталась на месте."
+                ) from None
+            return (
+                "Код отклонён. Введи код этой же попытки ещё раз; новый код не запрашивался."
+                if phase == "code"
+                else "Пароль 2FA не принят. Можно повторить ввод один раз."
+            )
+        except errors.FloodWaitError as ex:
+            put_cooldown(self.uid, ex.seconds)
+            raise
+        self.fresh_auth = True
+        self.challenge = ""
+        self.me = await asyncio.wait_for(self.cl.get_me(), 18)
+        self._owner_ok(self.me)
+        self.stage = "confirm"
+        return (
+            "Telegram подтвердил аккаунт. Проверь ID и нажми «Сохранить подключение»."
+        )
+
+    async def finish(self):
+        if self.stage != "confirm" or self.me is None:
+            raise LinkProblem("Нет подтверждённого входа для сохранения.")
+        self._owner_ok(self.me)
+        if file_stamp(session_path(self.uid)) != self.old_stamp:
+            raise LinkProblem(
+                "Старая сессия изменилась во время входа. Она не перезаписана."
+            )
+        if self.cl is not None:
+            await disconnect_safely(self.cl, strict=True)
+            self.cl = None
+        if file_stamp(session_path(self.uid)) != self.old_stamp:
+            raise LinkProblem(
+                "Сессия в data изменилась перед сохранением. Она не перезаписана."
+            )
+        fresh = self.candidate is not None
+        if fresh and (not self.candidate.is_file() or self.candidate.is_symlink()):
+            raise LinkProblem("Временная сессия не готова к сохранению.")
+        # Save a private, per-owner app pair so a PC or a privately mounted data volume
+        # does not need a second manual API configuration. Never export session strings.
+        path = local_app_path(self.uid)
+        previous = read_local_app(self.uid)
+        row = {
+            "schema": 1,
+            "owner_id": self.uid,
+            "nick": self.nick,
+            "api_id": self.api,
+            "api_hash": self.secret,
+        }
+        save_dict(path, row)
+        try:
+            if fresh:
+                publish_session(self.candidate, self.uid, self.me, nickname=self.nick)
+            else:
+                register_link(self.uid, self.me, nickname=self.nick)
+        except BaseException:
+            if not fresh or self.candidate.exists():
+                if previous:
+                    save_dict(path, previous)
+                else:
+                    path.unlink(missing_ok=True)
+            else:
+                # File promotion succeeded; keep its matching app pair even if users.json failed.
+                self.committed = True
+            raise
+        self.committed = True
+        self.stage = "done"
+        self.secret = ""
+        self.phone = ""
+        self.challenge = ""
+        self.fresh_auth = False
+        if self.tmp is not None:
+            self.tmp.cleanup()
+            self.tmp = None
+
+    async def close(self):
+        # Only ever revoke our NEW, temporary login on cancellation, never an existing session.
+        cl = self.cl
+        self.cl = None
+        try:
+            if (
+                (self.submitted or self.fresh_auth)
+                and not self.committed
+                and self.candidate is not None
+                and self.candidate.is_file()
+            ):
+                try:
+                    if cl is None or not cl.is_connected():
+                        await disconnect_safely(cl)
+                        cl = live_client(self.candidate, self.api, self.secret)
+                        await asyncio.wait_for(cl.connect(), 7)
+                    if self.fresh_auth or await asyncio.wait_for(cl.get_me(), 5):
+                        if await asyncio.wait_for(cl.log_out(), 8) is False:
+                            LOG.warning(
+                                "Не подтверждён отзыв временного входа. Проверь устройства в Telegram."
+                            )
+                except Exception as ex:
+                    LOG.warning(
+                        "Отмена временного входа: %s; при необходимости проверь устройства в Telegram.",
+                        type(ex).__name__,
+                    )
+        finally:
+            try:
+                await disconnect_safely(cl)
+            finally:
+                if self.tmp is not None:
+                    self.tmp.cleanup()
+                    self.tmp = None
+                self.secret = ""
+                self.phone = ""
+                self.challenge = ""
+                self.me = None
+                self.submitted = False
+                self.fresh_auth = False
+                if self.stage != "done":
+                    self.stage = "closed"
+
+
+class LocalLoginWindow:
+    """Native desktop input only. Tk and Telethon share a single asyncio thread."""
+
+    def __init__(self, root, tk, ttk, owner_id=None):
+        self.root, self.tk, self.ttk = root, tk, ttk
+        self.flow = DesktopPair()
+        self.job = None
+        self.exit_requested = False
+        self.uid_text = str(owner_id or "")
+        self.nick = ""
+        self.phone = "+220"
+        self.fields = {}
+        self.pad = {}
+        self.page_id = ""
+        self.primary = None
+        self.notes = None
+        self.bg = "#f6f8fb"
+        self.ink = "#172e3d"
+        self.dim = "#415e70"
+        self.accent = "#12695f"
+        self.font = "TkDefaultFont"
+        from tkinter import font as tkfont
+
+        self.family = tkfont.nametofont("TkDefaultFont", root=root).actual("family")
+        root.title("UserBot · Подключение своего аккаунта")
+        root.configure(bg=self.bg)
+        sw, sh = root.winfo_screenwidth(), root.winfo_screenheight()
+        w = min(570, max(400, sw - 34))
+        h = min(690, max(460, sh - 80))
+        root.geometry(f"{w}x{h}")
+        root.minsize(min(w, 410), min(h, 450))
+        root.protocol("WM_DELETE_WINDOW", self.close_window)
+        root.bind("<Return>", self._enter)
+        root.bind("<Escape>", lambda _: self.close_window())
+        root.report_callback_exception = lambda cls, val, tb: self.feedback(
+            "Окно не выполнило действие: " + cls.__name__ + "."
+        )
+        style = ttk.Style(root)
+        if "clam" in style.theme_names():
+            style.theme_use("clam")
+        style.configure("Owner.TButton", font=(self.family, 11), padding=(11, 7))
+        style.configure(
+            "Next.Owner.TButton",
+            foreground="white",
+            background=self.accent,
+            font=(self.family, 11, "bold"),
+            padding=(12, 8),
+        )
+        style.map(
+            "Next.Owner.TButton",
+            background=[("active", "#0b524c"), ("pressed", "#08433e")],
+        )
+        style.configure("Pad.Owner.TButton", font=(self.family, 14), padding=(8, 6))
+        style.configure("Owner.TEntry", padding=7)
+        root.columnconfigure(0, weight=1)
+        root.rowconfigure(2, weight=1)
+        hdr = tk.Frame(root, bg="#142d39")
+        hdr.grid(row=0, column=0, sticky="ew")
+        hdr.columnconfigure(0, weight=1)
+        tk.Label(
+            hdr,
+            text="UserBot  /  Личное подключение",
+            font=(self.family, 15, "bold"),
+            fg="white",
+            bg="#142d39",
+            anchor="w",
+            padx=22,
+            pady=14,
+        ).grid(row=0, column=0, sticky="ew")
+        tk.Label(
+            hdr,
+            text="v" + VERSION,
+            font=(self.family, 10),
+            fg="#afdcd0",
+            bg="#142d39",
+            padx=14,
+        ).grid(row=0, column=1)
+        self.bars = tk.Frame(root, bg=self.bg)
+        self.bars.grid(row=1, column=0, sticky="ew", padx=22, pady=(14, 0))
+        self.segs = []
+        for k in range(4):
+            self.bars.columnconfigure(k, weight=1, uniform="a")
+            bar = tk.Frame(self.bars, height=4, bg="#d6e1e5")
+            bar.grid(row=0, column=k, sticky="ew", padx=(0, 4))
+            self.segs.append(bar)
+        viewport = tk.Frame(root, bg=self.bg)
+        viewport.grid(row=2, column=0, sticky="nsew", padx=(22, 12), pady=(6, 0))
+        viewport.columnconfigure(0, weight=1)
+        viewport.rowconfigure(0, weight=1)
+        self.canvas = tk.Canvas(viewport, highlightthickness=0, bg=self.bg, bd=0)
+        self.canvas.grid(row=0, column=0, sticky="nsew")
+        scroll = ttk.Scrollbar(viewport, orient="vertical", command=self.canvas.yview)
+        scroll.grid(row=0, column=1, sticky="ns")
+        self.canvas.configure(yscrollcommand=scroll.set)
+        self.body = tk.Frame(self.canvas, bg=self.bg)
+        self.body_id = self.canvas.create_window(0, 0, window=self.body, anchor="nw")
+        self.body.bind(
+            "<Configure>",
+            lambda _: self.canvas.configure(scrollregion=self.canvas.bbox("all")),
+        )
+        self.canvas.bind("<Configure>", self._width)
+        self.footer = tk.Frame(root, bg=self.bg)
+        self.footer.grid(row=3, column=0, sticky="ew", padx=22, pady=(6, 14))
+        self.wrap = []
+        self.account_page()
+
+    def _enter(self, _event=None):
+        if _event is not None and isinstance(_event.widget, self.ttk.Button):
+            return "break"
+        if self.primary is not None and not self.busy():
+            self.primary.invoke()
+        return "break"
+
+    def _width(self, event):
+        self.canvas.itemconfigure(self.body_id, width=max(200, event.width - 3))
+        for w in self.wrap:
+            if w.winfo_exists():
+                w.configure(wraplength=max(185, event.width - 14))
+
+    def busy(self):
+        return self.job is not None and not self.job.done()
+
+    def close_window(self):
+        self.exit_requested = True
+        if self.busy():
+            self.job.cancel()
+
+    def feedback(self, text):
+        if self.notes is not None and not self.exit_requested:
+            self.notes.configure(text=text)
+            self.root.update_idletasks()
+            self.canvas.yview_moveto(1.0)
+
+    def label(self, text, size=11, color=None, bold=False, space=(3, 3)):
+        w = self.tk.Label(
+            self.body,
+            text=text,
+            font=(self.family, size, "bold" if bold else "normal"),
+            fg=color or self.ink,
+            bg=self.bg,
+            justify="left",
+            anchor="w",
+            wraplength=max(230, self.canvas.winfo_width() - 16),
+        )
+        self.wrap.append(w)
+        w.pack(fill="x", pady=space)
+        return w
+
+    def scene(self, id, step, title, hint=""):
+        for field in self.fields.values():
+            try:
+                field.delete(0, "end")
+            except self.tk.TclError:
+                pass
+        self.fields = {}
+        self.pad = {}
+        self.page_id = id
+        self.primary = None
+        self.notes = None
+        self.wrap = []
+        for parent in (self.body, self.footer):
+            for c in parent.winfo_children():
+                c.destroy()
+        for k, bar in enumerate(self.segs):
+            bar.configure(bg=self.accent if k < step else "#d6e1e5")
+        self.canvas.yview_moveto(0)
+        self.label(f"ЛОКАЛЬНОЕ ОКНО    /    {step} ИЗ 4", 9, self.accent, True, (7, 3))
+        self.label(title, 20, bold=True, space=(0, 6))
+        if hint:
+            self.label(hint, color=self.dim, space=(0, 8))
+
+    def entry(self, key, label, value="", masked=False):
+        self.label(label, 10, bold=True, space=(7, 2))
+        e = self.ttk.Entry(
+            self.body,
+            font=(self.family, 13),
+            show="•" if masked else "",
+            style="Owner.TEntry",
+            exportselection=False,
+        )
+        e.pack(fill="x", padx=(1, 4), pady=(0, 3))
+        e.insert(0, value)
+        self.fields[key] = e
+        if masked:
+            for seq in ("<<Copy>>", "<<Cut>>"):
+                e.bind(seq, lambda _: "break")
+        return e
+
+    def actions(self, text=None, action=None, back_action=None, close_text="Закрыть"):
+        self.notes = self.label("", 10, "#963821", space=(5, 4))
+        if back_action:
+            self.ttk.Button(
+                self.footer, text="‹ Назад", command=back_action, style="Owner.TButton"
+            ).pack(side="left")
+        self.ttk.Button(
+            self.footer,
+            text=close_text,
+            command=self.close_window,
+            style="Owner.TButton",
+        ).pack(side="left", padx=(5 if back_action else 0, 0))
+        if text:
+            self.primary = self.ttk.Button(
+                self.footer, text=text, command=action, style="Next.Owner.TButton"
+            )
+            self.primary.pack(side="right")
+
+    def account_page(self):
+        self.scene(
+            "account",
+            1,
+            "Как назвать аккаунт?",
+            "Это мастер твоего юзербота на этом компьютере. Сессия позволит твоему приложению действовать от имени аккаунта. Подключай только свой аккаунт.",
+        )
+        first = self.entry(
+            "nick", "Ник для панели · не меняет имя в Telegram", self.nick
+        )
+        self.entry("uid", "Числовой ID подключаемого аккаунта", self.uid_text)
+        self.label(
+            "Переключись именно на свой +220 и открой /start в панели. Скопируй строку ID, не номер телефона. Сверим его с ответом Telegram до сохранения.",
+            10,
+            self.dim,
+        )
+        self.actions("Далее →", self.read_account)
+        first.focus_set()
+
+    def read_account(self):
+        try:
+            nick = valid_nickname(self.fields["nick"].get())
+            uid = valid_id(self.fields["uid"].get())
+        except LinkProblem as ex:
+            self.feedback(str(ex))
+            return
+        except ValueError:
+            self.feedback("В поле ID нужны только цифры из /start этого аккаунта.")
+            return
+        self.nick = nick
+        self.uid_text = str(uid)
+        self.phone_page()
+
+    def phone_page(self):
+        self.scene(
+            "phone",
+            2,
+            "Свой номер телефона",
+            "Введи полный международный номер существующего аккаунта. Здесь нет списка разрешённых стран.",
+        )
+        e = self.entry("phone", "Номер с кодом страны", self.phone)
+        self.label(
+            "Например, для Гамбии оставь +220 и допиши свой номер. Другой аккаунт — замени код страны. Пока Telegram ничего не запрашивал.",
+            10,
+            self.dim,
+        )
+        self.actions("Далее →", self.read_phone, self.account_page)
+        e.focus_set()
+        e.icursor("end")
+
+    def read_phone(self):
+        try:
+            self.phone = iso_phone(self.fields["phone"].get())
+        except LinkProblem:
+            self.feedback("Нужен полный номер: плюс, код страны и цифры номера.")
+            return
+        self.api_page()
+
+    def api_page(self):
+        self.scene(
+            "api",
+            3,
+            "Твоё приложение Telegram",
+            "В браузере открой https://my.telegram.org/apps → API development tools. Используй пару от своего приложения; для каждого номера отдельное приложение не требуется.",
+        )
+        e = self.entry("api", "App api_id · число")
+        self.entry("hash", "App api_hash · 32 символа", masked=True)
+        try:
+            require_pair_api(int(self.uid_text))
+            ready = True
+        except (LinkProblem, ValueError, OSError):
+            ready = False
+        self.label(
+            (
+                "Пара уже настроена на этом ПК. Оставь оба поля пустыми, чтобы использовать её."
+                if ready
+                else "Пара на этом ПК не найдена. Заполни оба поля здесь, не в боте и не в GitHub."
+            )
+            + " Запрос выполняется только по твоему нажатию.",
+            10,
+            self.dim,
+        )
+        self.actions("Запросить код", self.start_code, self.phone_page)
+        e.focus_set()
+
+    def start_code(self):
+        try:
+            api, h = local_pair_input(
+                int(self.uid_text), self.fields["api"].get(), self.fields["hash"].get()
+            )
+        except (LinkProblem, ValueError) as ex:
+            self.feedback(cli_explanation(ex))
+            return
+        self.launch(
+            lambda: self.flow.start(self.uid_text, self.nick, self.phone, str(api), h),
+            3,
+            "Связываюсь с Telegram…",
+        )
+
+    def secret_page(self, notice):
+        code = self.flow.stage == "code"
+        words = code and self.flow.channel in (
+            "SentCodeTypeSmsWord",
+            "SentCodeTypeSmsPhrase",
+        )
+        title = (
+            ("Слово или фраза из SMS" if words else "Код из Telegram")
+            if code
+            else "Двухэтапная проверка"
+        )
+        self.scene("code" if code else "password", 4, title, notice)
+        e = self.entry(
+            "value",
+            ("Текст из SMS целиком" if words else "Код текущей попытки")
+            if code
+            else "Облачный пароль 2FA",
+            masked=True,
+        )
+        if code and not words:
+            length = f" · цифр: {self.flow.code_len}" if self.flow.code_len else ""
+            self.label(
+                "Способ: "
+                + self.flow.channel
+                + length
+                + ". Нажимай цифры или используй клавиатуру. Ввод уйдёт напрямую Telegram только после нажатия «Проверить».",
+                10,
+                self.dim,
+            )
+            pad = self.tk.Frame(self.body, bg=self.bg)
+            pad.pack(fill="x", padx=(0, 2), pady=(3, 0))
+            for col in range(3):
+                pad.columnconfigure(col, weight=1, uniform="pad")
+            for i, ch in enumerate(
+                ("1", "2", "3", "4", "5", "6", "7", "8", "9", "C", "0", "⌫")
+            ):
+                b = self.ttk.Button(
+                    pad,
+                    text=ch,
+                    style="Pad.Owner.TButton",
+                    width=4,
+                    command=lambda v=ch: self.press(v),
+                )
+                b.grid(row=i // 3, column=i % 3, sticky="ew", padx=2, pady=2)
+                self.pad[ch] = b
+        elif words:
+            self.label(
+                "Способ: "
+                + self.flow.channel
+                + ". Используй обычную клавиатуру. Введи именно слово или всю фразу, а не только цифры.",
+                10,
+                self.dim,
+            )
+        else:
+            self.label(
+                "Пароль не записывается в файлы и не отправляется в Telegram-бот. Введи его с клавиатуры.",
+                10,
+                self.dim,
+            )
+        self.actions("Проверить", self.submit_value, close_text="Отменить вход")
+        e.focus_set()
+
+    def press(self, ch):
+        if self.page_id != "code" or self.busy():
+            return
+        e = self.fields["value"]
+        n = len(e.get())
+        if ch == "C":
+            e.delete(0, "end")
+        elif ch == "⌫" and n:
+            e.delete(n - 1, "end")
+        elif ch in tuple("0123456789") and n < 256:
+            e.insert("end", ch)
+
+    def submit_value(self):
+        value = self.fields["value"].get()
+        if not value:
+            self.feedback("Сначала введи значение.")
+            return
+        self.launch(lambda: self.flow.verify(value), 4, "Проверяю подтверждение…")
+
+    def confirm_page(self, notice):
+        self.scene("confirm", 4, "Аккаунт подтверждён", notice)
+        self.label(self.nick, 16, bold=True)
+        self.label("Telegram ID: " + self.uid_text, color=self.dim)
+        shown = self.flow.phone
+        if shown:
+            prefix = "+220" if shown.startswith("+220") else "+"
+            self.label(f"Номер в мастере: {prefix} •••• {shown[-3:]}", color=self.dim)
+        self.label(
+            "Сессия будет сохранена в закрытом каталоге на этом компьютере. Сейчас сообщения от твоего имени не отправляются. Автоответы RubUP включаются отдельно в меню аккаунта.",
+            11,
+            space=(12, 4),
+        )
+        self.actions(
+            "Сохранить подключение",
+            lambda: self.launch(self.flow.finish, 4, "Сохраняю сессию…"),
+            close_text="Отменить",
+        )
+
+    def done_page(self):
+        self.scene(
+            "done", 4, "Сессия сохранена", f"{self.nick} · Telegram ID {self.uid_text}"
+        )
+        self.label("Личный каталог данных", 10, bold=True)
+        w = self.ttk.Entry(self.body, style="Owner.TEntry")
+        w.insert(0, str(DATA_DIR))
+        w.configure(state="readonly")
+        w.pack(fill="x", padx=(0, 3))
+        self.label(
+            f"Для своего BotHost понадобятся только два НОВЫХ файла:\nsession_{self.uid_text}.session\nowner_app_{self.uid_text}.json",
+            11,
+            space=(12, 5),
+        )
+        self.label(
+            "Если у тебя есть закрытый файловый доступ: останови сервис, помести только эти файлы в его постоянный каталог data, запусти и из этого же аккаунта нажми «Войти · моя сессия». Не перезаписывай одноимённые файлы, не копируй весь data и не запускай одну и ту же сессию на ПК и сервере одновременно.",
+            10,
+            self.dim,
+        )
+        self.label(
+            "Оба файла секретные. Никогда не отправляй их в чат, GitHub или поддержку. Если нет приватной загрузки, используй регистрацию через переменные хостинга либо запускай панель на своём ПК с этим каталогом данных.",
+            10,
+            self.dim,
+        )
+        self.actions(close_text="Готово")
+
+    def error_page(self, message):
+        self.scene("error", 4, "Вход не завершён", message)
+        self.label(
+            "Не удаляй имеющиеся сессии. Если прервал вход после подтверждения, можешь проверить раздел «Настройки → Устройства» в Telegram. Ошибка не подтверждает доставку SMS.",
+            10,
+            self.dim,
+        )
+        self.actions("К началу", self.restart)
+
+    def restart(self):
+        self.flow = DesktopPair()
+        self.phone = "+220"
+        self.account_page()
+
+    def launch(self, work, step, notice):
+        if self.busy() or self.exit_requested:
+            return
+        self.scene(
+            "busy",
+            step,
+            notice,
+            "Дождись ответа. Код не запрашивается повторно по таймеру.",
+        )
+        self.actions(close_text="Отменить")
+
+        async def job():
+            try:
+                result = await work()
+                if self.exit_requested:
+                    return
+                if self.flow.stage in ("code", "password"):
+                    self.secret_page(result or "")
+                elif self.flow.stage == "confirm":
+                    self.confirm_page(result or "")
+                elif self.flow.stage == "done":
+                    self.phone = ""
+                    self.done_page()
+            except asyncio.CancelledError:
+                raise
+            except Exception as ex:
+                await self.flow.close()
+                if not self.exit_requested:
+                    self.error_page(cli_explanation(ex))
+
+        self.job = asyncio.create_task(job(), name="local-interactive-sign-in")
+
+    async def run(self):
+        try:
+            while not self.exit_requested:
+                self.root.update()
+                if not self.exit_requested:
+                    await asyncio.sleep(0.025)
+        finally:
+            if self.job is not None:
+                if not self.job.done():
+                    self.job.cancel()
+                await asyncio.gather(self.job, return_exceptions=True)
+            await self.flow.close()
+
+
+async def run_desktop_window(owner_id=None):
+    # Tk is deliberately optional for headless BotHost. No socket is ever opened for UI input.
+    try:
+        import tkinter as tk
+        from tkinter import ttk
+    except ImportError:
+        raise LinkProblem(
+            "Для --login-window нужен Python с Tkinter на личном ПК (на Linux обычно пакет python3-tk). На BotHost запускай без этого параметра."
+        ) from None
+    try:
+        root = tk.Tk()
+    except tk.TclError:
+        raise LinkProblem(
+            "Не удалось открыть локальное окно. Запусти python main.py --login-window на своём ПК с графическим экраном, а не в логах BotHost."
+        ) from None
+    global DATA_DIR, USERS_FILE
+    previous = DATA_DIR, USERS_FILE
+    try:
+        directory = local_data_home().expanduser().resolve()
+        if any((p / ".git").exists() for p in (directory, *directory.parents)):
+            raise LinkProblem(
+                "Этот путь находится в Git-репозитории. Для локального входа выбери приватный USERBOT_DATA_DIR вне Git или убери эту переменную."
+            )
+        DATA_DIR = directory
+        USERS_FILE = directory / "users.json"
+        with process_lease():
+            ui = LocalLoginWindow(root, tk, ttk, owner_id)
+            await ui.run()
+    finally:
+        DATA_DIR, USERS_FILE = previous
+        try:
+            root.destroy()
+        except tk.TclError:
+            pass
 
 
 def main():
-    init_system()
-
-    async def post_init(application):
-        await auto_run_existing_bots()
-        await auto_run_mirrors()
-
-    app = ApplicationBuilder().token(BOT_TOKEN).post_init(post_init).build()
-
-    conv = ConversationHandler(
-        entry_points=[
-            CommandHandler("start", cmd_start),
-            CommandHandler("setimages", cmd_set_images),
-            CommandHandler("reset_me", cmd_reset_me),
-            CommandHandler("addpromo", cmd_addpromo),
-        ],
-        states={
-            "MENU": [CallbackQueryHandler(menu_router)],
-            "REG_NICK": [CallbackQueryHandler(menu_router), MessageHandler(filters.TEXT & ~filters.COMMAND, reg_nick)],
-            "LOGIN_PHONE": [CallbackQueryHandler(menu_router), MessageHandler(filters.TEXT & ~filters.COMMAND, login_phone)],
-            "LOGIN_API_ID": [CallbackQueryHandler(menu_router), MessageHandler(filters.TEXT & ~filters.COMMAND, login_api_id)],
-            "LOGIN_API_HASH": [CallbackQueryHandler(menu_router), MessageHandler(filters.TEXT & ~filters.COMMAND, login_api_hash)],
-            "LOGIN_PHONE_EXISTING": [CallbackQueryHandler(menu_router, pattern="^back_main$"), MessageHandler(filters.TEXT & ~filters.COMMAND, login_phone_existing)],
-            "WAIT_CODE": [
-                CallbackQueryHandler(pinpad_click_handler, pattern="^pin_"),
-                CallbackQueryHandler(menu_router, pattern="^back_main$"),
-                MessageHandler(filters.TEXT & ~filters.COMMAND, wait_code_text),
-            ],
-            "WAIT_2FA": [CallbackQueryHandler(menu_router, pattern="^back_main$"), MessageHandler(filters.TEXT & ~filters.COMMAND, wait_2fa)],
-            "MODULE_INSTALL": [CallbackQueryHandler(menu_router), MessageHandler((filters.Document.ALL | filters.TEXT) & ~filters.COMMAND, module_download_handler)],
-            "SO2": [CallbackQueryHandler(menu_router), MessageHandler(filters.TEXT & ~filters.COMMAND, so2_text_handler)],
-            "OSINT": [CallbackQueryHandler(menu_router), MessageHandler(filters.TEXT & ~filters.COMMAND, osint_input_handler)],
-            "UNPARSER": [CallbackQueryHandler(menu_router), MessageHandler(filters.TEXT & ~filters.COMMAND, unparser_password_handler)],
-            "WAIT_MIRROR_TOKEN": [CallbackQueryHandler(menu_router, pattern="^back_main$|^u_partner$"), MessageHandler(filters.TEXT & ~filters.COMMAND, wait_mirror_token)],
-            "WAIT_TIMENICK": [CallbackQueryHandler(menu_router), MessageHandler(filters.TEXT & ~filters.COMMAND, wait_timenick)],
-            "SONYA_CHAT": [CallbackQueryHandler(menu_router), MessageHandler(filters.TEXT & ~filters.COMMAND, sonya_chat)],
-            "WAIT_PROMO_ACTIVATE": [CallbackQueryHandler(menu_router), MessageHandler(filters.TEXT & ~filters.COMMAND, promo_activate)],
-            "SCREENLOCK": [CallbackQueryHandler(menu_router), MessageHandler(filters.TEXT & ~filters.COMMAND, screenlock_token_handler)],
-            "WAIT_CRYPTOBIO": [CallbackQueryHandler(menu_router), MessageHandler(filters.TEXT & ~filters.COMMAND, wait_cryptobio)],
-            "ADMIN_LOGIN": [CallbackQueryHandler(menu_router), MessageHandler(filters.TEXT & ~filters.COMMAND, admin_login)],
-            "ADMIN_MENU": [CallbackQueryHandler(admin_router)],
-            "SET_IMAGES": [
-                CommandHandler("start", cmd_start),
-                MessageHandler(filters.PHOTO, setimages_handler),
-                MessageHandler(filters.TEXT & ~filters.COMMAND, lambda u, c: u.message.reply_text("❌ Отправь фото, не текст.") or "SET_IMAGES"),
-            ],
-        },
-        fallbacks=[
-            CommandHandler("start", cmd_start),
-            CommandHandler("reset_me", cmd_reset_me),
-            CommandHandler("addpromo", cmd_addpromo),
-            CallbackQueryHandler(menu_router),
-        ],
-        per_message=False,
-        per_chat=True,
-        per_user=True,
-        allow_reentry=True,
-        conversation_timeout=600,
+    parser = argparse.ArgumentParser(
+        description="UserBot | Ru — RubUP. Безопасный контроллер собственных сессий."
     )
+    modes = parser.add_mutually_exclusive_group()
+    modes.add_argument("--check", action="store_true")
+    modes.add_argument("--login", action="store_true")
+    modes.add_argument(
+        "--login-window",
+        action="store_true",
+        help="личное окно входа с PIN-падом (не для BotHost)",
+    )
+    parser.add_argument(
+        "--owner-id",
+        metavar="ID",
+        help="публичный числовой ID из /start, только для --login-window",
+    )
+    args = parser.parse_args()
+    if args.owner_id is not None:
+        if not args.login_window:
+            parser.error("--owner-id используется только с --login-window.")
+        try:
+            args.owner_id = valid_id(args.owner_id)
+        except ValueError:
+            parser.error("--owner-id: нужен числовой ID из /start, не телефон.")
+    configure_logging()
+    os.umask(0o077)
+    if args.check:
+        import telegram
+        import telethon
 
-    async def global_error_handler(update: object, context: ContextTypes.DEFAULT_TYPE):
-        logger.error(f"Необработанное исключение: {context.error}", exc_info=context.error)
-        if isinstance(update, Update) and update.effective_message:
-            try:
-                await update.effective_message.reply_text("⚠️ Произошла ошибка. Попробуй /start", reply_markup=get_guest_kb())
-            except Exception:
-                pass
+        users = read_dict(USERS_FILE)
+        if not any(
+            b.callback_data == "rup:home"
+            for row in user_menu().inline_keyboard
+            for b in row
+        ):
+            raise SystemExit("Не подключено меню RubUP")
+        # Building dispatch tables is local: no Bot API request and no MTProto connection.
+        with asyncio.Runner() as runner:
+            runner.get_loop()
+            probe = build_app("0:offline")
+            if not {
+                "MENU",
+                "OWN_NICK",
+                "OWN_CONTACT",
+                "RUBUP_EDIT_LINK",
+                "RUBUP_EDIT_TEXT",
+            }.issubset(probe.handlers[0][0].states):
+                raise SystemExit("Не все обработчики зарегистрированы.")
 
-    app.add_error_handler(global_error_handler)
-    app.add_handler(conv)
-    app.add_handler(PreCheckoutQueryHandler(pre_checkout))
-    app.add_handler(MessageHandler(filters.SUCCESSFUL_PAYMENT, successful_payment))
-    logger.info("✅ UserBot Manager запущен!")
-    app.run_polling(drop_pending_updates=True)
+            async def close_probe():
+                for transport in probe.bot._request:
+                    await transport.shutdown()
+
+            runner.run(close_probe())
+        print(
+            f"Записей users.json: {len(users)}. Отсутствие файла допустимо при первом запуске."
+        )
+        print(
+            f"Файл загружен; PTB {telegram.__version__}, Telethon {telethon.__version__}. Источник сессий: {DATA_DIR}."
+        )
+        print(
+            "BOT_TOKEN: "
+            + (
+                "задан (не проверялся в сети)"
+                if os.environ.get("BOT_TOKEN")
+                else "не задан"
+            )
+        )
+        print(
+            f"Версия {VERSION}. Регистрация своей сессии не требует RUBUP_ACCOUNT_IDS. ID для отправки RubUP: {len(configured_ids())}."
+        )
+        print("Проверка без сети завершена. Бот не запускался, сессии не открывались.")
+        return
+    if args.login_window:
+        try:
+            asyncio.run(run_desktop_window(args.owner_id))
+        except (KeyboardInterrupt, EOFError):
+            raise SystemExit("Локальный вход отменён.") from None
+        except (
+            errors.RPCError,
+            OSError,
+            sqlite3.Error,
+            RuntimeError,
+            ValueError,
+            LinkProblem,
+        ) as ex:
+            if isinstance(ex, RuntimeError) and "каталог" in str(ex):
+                raise SystemExit(
+                    "Этот каталог занят. Не запускай мастер и панель одновременно на одном data."
+                ) from None
+            raise SystemExit(cli_explanation(ex)) from None
+        return
+    if args.login:
+        if not sys.stdin.isatty() or not sys.stderr.isatty():
+            raise SystemExit(
+                "Нужен приватный интерактивный терминал владельца. Через логи или Telegram вход не выполняется."
+            )
+        try:
+            with process_lease():
+                asyncio.run(private_login())
+        except (KeyboardInterrupt, EOFError):
+            raise SystemExit("Вход отменён.") from None
+        except (
+            errors.RPCError,
+            OSError,
+            sqlite3.Error,
+            RuntimeError,
+            ValueError,
+            LinkProblem,
+        ) as e:
+            raise SystemExit(cli_explanation(e)) from None
+        return
+    token = os.environ.get("BOT_TOKEN", "").strip()
+    if not re.fullmatch(r"[0-9]{5,16}:[A-Za-z0-9_-]{20,100}", token):
+        raise SystemExit(
+            "Задай новый BOT_TOKEN в секретах хостинга. Не вставляй токен в main.py."
+        )
+    try:
+        with process_lease(), asyncio.Runner() as runner:
+            # Give PTB one current loop. Quiesce all managed clients before Runner closes it.
+            runner.get_loop()
+            build_app(token).run_polling(
+                drop_pending_updates=False,
+                allowed_updates=["message", "callback_query", "pre_checkout_query"],
+                bootstrap_retries=0,
+                close_loop=False,
+            )
+    except KeyboardInterrupt:
+        pass
+    except (TelegramError, RuntimeError, OSError) as e:
+        if isinstance(e, RuntimeError) and "каталог" in str(e):
+            raise SystemExit(
+                "Каталог data занят или недоступен. Запускай только один экземпляр панели."
+            ) from None
+        raise SystemExit(
+            "Панель не запущена: "
+            + type(e).__name__
+            + ". Проверь BOT_TOKEN, права к data и количество экземпляров. Токен в лог не выводится."
+        ) from None
 
 
 if __name__ == "__main__":

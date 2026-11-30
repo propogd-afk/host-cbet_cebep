@@ -103,7 +103,7 @@ DATA_DIR = (
 )
 USERS_FILE = DATA_DIR / "users.json"
 # Не вписывай токен, API hash, номер или коды в этот файл. Пустой список не включает отправку.
-_RUBUP_LOCAL_ACCOUNT_IDS = "8899367655"
+_RUBUP_LOCAL_ACCOUNT_IDS = "8899367655,8826185553"
 LOG = logging.getLogger("userbot")
 VERSION = "2.3-chat-0862cba-3"
 MENU = "MENU"

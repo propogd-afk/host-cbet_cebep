@@ -105,7 +105,7 @@ USERS_FILE = DATA_DIR / "users.json"
 # Не вписывай токен, API hash, номер или коды в этот файл. Пустой список не включает отправку.
 _RUBUP_LOCAL_ACCOUNT_IDS = "8899367655"
 LOG = logging.getLogger("userbot")
-VERSION = "2.3-chat-0862cba-2"
+VERSION = "2.3-chat-0862cba-3"
 MENU = "MENU"
 ROOT_MODULES = frozenset(("autoreply", "timenick", "cryptobio"))
 
@@ -3533,6 +3533,8 @@ async def menu_router(update, context):
         return MENU
     if d == "g_reg":
         return await chat_start(update, context)
+    if d.startswith("pin_"):
+        return await chat_pinpad(update, context)
     if d.startswith("authc") or d.startswith("auth:"):
         try:
             if d in ("authc:start", "authc_continue"):
@@ -3983,6 +3985,24 @@ def chat_pending(uid):
     return r
 
 
+PINPAD_MAX = 8
+
+
+def pinpad_kb(entered, *, resend=False, word=False):
+    dots = "•" * len(entered) if entered else "— — —"
+    rows = [[btn(f"🔢 Код: {dots}", "pin_noop")]]
+    for pair in (("1", "2", "3"), ("4", "5", "6"), ("7", "8", "9")):
+        rows.append([btn(d, "pin_" + d) for d in pair])
+    rows.append([btn("⌫", "pin_back"), btn("0", "pin_0"), btn("✅ Отправить", "pin_submit")])
+    if resend:
+        rows.append([btn("📲 Прислать код заново", "authc:resend")])
+    if word:
+        rows.append([btn("⌨️ Ввести слово/фразу", "pin_word")])
+    rows.append([btn("✖ Отменить регистрацию", "authc:cancel")])
+    rows.append(back())
+    return keys(*rows)
+
+
 def chat_kb(*, resend=False):
     rows = []
     if resend:
@@ -3990,6 +4010,18 @@ def chat_kb(*, resend=False):
     rows.append([btn("✖ Отменить регистрацию", "authc:cancel")])
     rows.append(back())
     return keys(*rows)
+
+
+def chat_input_kb(uid, *, resend=False):
+    """Для шага ввода кода — сразу пинпад: код не уходит в чат текстом."""
+    r = chat_state(uid)
+    if r.get("stage") == "code" and r.get("delivery") != "SentCodeTypeEmailCode":
+        return pinpad_kb(
+            "",
+            resend=resend,
+            word=r.get("delivery") in ("SentCodeTypeSmsWord", "SentCodeTypeSmsPhrase"),
+        )
+    return chat_kb(resend=resend)
 
 
 def chat_ask_text(uid, stage):
@@ -4036,12 +4068,26 @@ def chat_code_prompt(r):
     where = DELIVERY_HELP.get(
         channel, "Посмотри служебное сообщение Telegram в этом аккаунте."
     )
+    tail = "Код действует около 10 минут. /cancel — отмена."
+    if channel == "SentCodeTypeEmailCode":
+        return (
+            "📩 Код отправлен.\n\n"
+            "Telegram прислал код на привязанную почту. Для этого способа введи его "
+            "сообщением в чат — это единственный вариант, который поддерживает Telegram.\n\n"
+            + tail
+        )
+    word = channel in ("SentCodeTypeSmsWord", "SentCodeTypeSmsPhrase")
     return (
         "📩 Код отправлен.\n\n"
         "Способ доставки, выбранный Telegram: " + channel + "\n" + where + "\n\n"
-        "Пришли сюда код из этого сообщения (цифры или слово). "
-        "Если включён облачный пароль, следующим шагом бот попросит 2FA.\n\n"
-        "Код действует около 10 минут. /cancel — отмена."
+        "Набери код кнопками ниже — так он не попадает в переписку и не блокируется. "
+        + (
+            "Если пришло слово или фраза, нажми «⌨️ Ввести слово/фразу».\n\n"
+            if word
+            else "⚠️ Не отправляй код текстом — Telegram блокирует такие сообщения.\n\n"
+        )
+        + "Если включён облачный пароль, следующим шагом бот попросит 2FA.\n\n"
+        + tail
     )
 
 
@@ -4327,7 +4373,9 @@ async def chat_start(update, context):
             if stage in ("nick", "phone", "api_id", "api_hash"):
                 await page(update, chat_ask_text(uid, stage), chat_kb())
             elif stage == "code":
-                await page(update, chat_code_prompt(pending), chat_kb(resend=True))
+                await page(
+                    update, chat_code_prompt(pending), chat_input_kb(uid, resend=True)
+                )
             else:
                 await page(update, chat_ask_2fa_text(), chat_kb())
             return CHAT_STAGE
@@ -4369,7 +4417,7 @@ async def chat_continue(update, context):
         if stage in ("nick", "phone", "api_id", "api_hash"):
             await page(update, chat_ask_text(uid, stage), chat_kb())
         elif stage == "code":
-            await page(update, chat_code_prompt(r), chat_kb(resend=True))
+            await page(update, chat_code_prompt(r), chat_input_kb(uid, resend=True))
         else:
             await page(update, chat_ask_2fa_text(), chat_kb())
         return CHAT_STAGE
@@ -4404,10 +4452,102 @@ async def chat_resend(update, context):
             old_db=r.get("old_db"),
         )
         fresh = chat_pending(uid) or r
-        await page(update, chat_code_prompt(fresh), chat_kb(resend=True))
+        await page(update, chat_code_prompt(fresh), chat_input_kb(uid, resend=True))
         return CHAT_STAGE
 
     return await chat_guard(update, context, go())
+
+
+async def chat_pinpad(update, context):
+    """Код набирается кнопками: callback-данные вместо текстового сообщения."""
+    q = update.callback_query
+    uid = valid_id(update.effective_user.id)
+    data = q.data
+    r = chat_pending(uid)
+    if not r or r.get("stage") != "code":
+        try:
+            await q.answer("Шаг кода не активен — нажми /start", show_alert=True)
+        except BadRequest:
+            pass
+        return MENU
+    if r.get("delivery") == "SentCodeTypeEmailCode":
+        try:
+            await q.answer(
+                "Для этого способа код вводится сообщением — пришли код в чат",
+                show_alert=True,
+            )
+        except BadRequest:
+            pass
+        return CHAT_STAGE
+    if data == "pin_noop":
+        return CHAT_STAGE
+    entered = str(context.user_data.get("chat_pin") or "")
+    if (data == "pin_0" or (len(data) == 5 and data[:4] == "pin_" and data[4:].isdigit())):
+        digit = data[4:]
+        if len(entered) < PINPAD_MAX:
+            entered += digit
+        context.user_data["chat_pin"] = entered
+        try:
+            await q.edit_message_reply_markup(reply_markup=pinpad_kb(entered, resend=True))
+        except BadRequest:
+            pass
+        return CHAT_STAGE
+    if data == "pin_back":
+        context.user_data["chat_pin"] = entered[:-1]
+        try:
+            await q.edit_message_reply_markup(
+                reply_markup=pinpad_kb(entered[:-1], resend=True)
+            )
+        except BadRequest:
+            pass
+        return CHAT_STAGE
+    if data == "pin_word":
+        context.user_data["chat_pin"] = ""
+        context.user_data["chat_word"] = True
+        try:
+            await q.edit_message_text(
+                "⌨️ Введи слово или фразу из SMS одним сообщением. "
+                "Текстом принимаются только такие значения — цифровой код "
+                "набери кнопками и не отправляй в чат.\n\n/cancel — отмена.",
+                reply_markup=keys([btn("✖ Отменить регистрацию", "authc:cancel")], back()),
+            )
+        except BadRequest:
+            pass
+        return CHAT_STAGE
+    if data == "pin_submit":
+        if not entered:
+            try:
+                await q.answer("Набери код кнопками 🙂", show_alert=True)
+            except BadRequest:
+                pass
+            return CHAT_STAGE
+        context.user_data["chat_pin"] = ""
+
+        async def go():
+            try:
+                outcome = await chat_submit_code(uid, entered)
+            except LinkProblem as e:
+                # Опечатка не тратит попытку: та же попытка, чистое поле ввода.
+                await page(
+                    update,
+                    "⚠️ " + str(e) + "\n\n" + chat_code_prompt(r),
+                    pinpad_kb("", resend=True),
+                )
+                return CHAT_STAGE
+            except errors.SessionPasswordNeededError:
+                await page(update, chat_ask_2fa_text(), chat_kb())
+                return CHAT_STAGE
+            if outcome == "2fa":
+                await page(update, chat_ask_2fa_text(), chat_kb())
+                return CHAT_STAGE
+            return await chat_success(update, context)
+
+        try:
+            return await chat_guard(update, context, go())
+        finally:
+            if chat_pending(uid).get("stage") != "code":
+                context.user_data.pop("chat_pin", None)
+    return CHAT_STAGE
 
 
 async def chat_cancel_action(update, context):
@@ -4511,12 +4651,30 @@ async def chat_stage_text(update, context):
                 old_db=r.get("old_db"),
             )
             fresh = chat_pending(uid) or r
-            await page(update, chat_code_prompt(fresh), chat_kb(resend=True))
+            await page(update, chat_code_prompt(fresh), chat_input_kb(uid, resend=True))
             return CHAT_STAGE
         if stage == "code":
+            # Текст принимается только для кодов на почту или для слова/фразы из
+            # SMS (явный режим из пинпада). Цифровой код из SMS/служебного чата
+            # текстом присылать нельзя — Telegram блокирует такие сообщения.
+            word_mode = bool(context.user_data.get("chat_word"))
+            if r.get("delivery") == "SentCodeTypeEmailCode" or word_mode:
+                if raw.isdigit() and word_mode:
+                    raise LinkProblem(
+                        "Цифровой код вводится кнопками: так Telegram не заблокирует "
+                        "сообщение. Кнопкой «⌨️ Ввести слово/фразу» присылают только "
+                        "слово или фразу из SMS."
+                    )
+            else:
+                raise LinkProblem(
+                    "Код вводится кнопками ниже: так он не попадает в переписку "
+                    "и Telegram его не заблокирует. Если пришло слово или фраза, "
+                    "нажми «⌨️ Ввести слово/фразу»."
+                )
+            context.user_data.pop("chat_word", None)
             if len(raw) > 256:
                 raise LinkProblem(
-                    "Слишком длинное значение для кода. Пришли только код из сообщения Telegram."
+                    "Слишком длинное значение для кода. Пришли только код из письма."
                 )
             try:
                 await msg.delete()

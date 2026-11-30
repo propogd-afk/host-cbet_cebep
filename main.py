@@ -105,7 +105,7 @@ USERS_FILE = DATA_DIR / "users.json"
 # Не вписывай токен, API hash, номер или коды в этот файл. Пустой список не включает отправку.
 _RUBUP_LOCAL_ACCOUNT_IDS = "8899367655"
 LOG = logging.getLogger("userbot")
-VERSION = "2.3-chat-0862cba"
+VERSION = "2.3-chat-0862cba-2"
 MENU = "MENU"
 ROOT_MODULES = frozenset(("autoreply", "timenick", "cryptobio"))
 
@@ -3032,11 +3032,15 @@ async def home(update, context, start_client=False):
             "menu",
         )
     else:
-        reason = (
-            "Остановлен владельцем, файл сессии сохранён."
-            if info.get("controller_paused")
-            else POOL.why(uid)
-        )
+        if info.get("controller_paused"):
+            reason = "Остановлен владельцем, файл сессии сохранён."
+        elif info.get("authenticated") is not True:
+            reason = (
+                "Сессия не подключена. Нажми «Регистрация · свой аккаунт» — номер, "
+                "API ID, API Hash и код вводятся прямо в чате."
+            )
+        else:
+            reason = POOL.why(uid)
         await illustrated(
             update,
             f"👤 Панель юзербота · {VERSION}\nID {uid}\n\n{reason}\nКод входа и пароль 2FA сюда не отправляй.",
@@ -3913,6 +3917,14 @@ CHAT_STAGE_LABELS = {
 }
 
 
+def pair_configured(uid):
+    try:
+        credentials(account_row(uid), uid=uid)
+        return True
+    except (ValueError, LinkProblem):
+        return False
+
+
 def chat_dir(uid):
     d = pair_dir(uid)
     if d.is_symlink():
@@ -4319,14 +4331,23 @@ async def chat_start(update, context):
             else:
                 await page(update, chat_ask_2fa_text(), chat_kb())
             return CHAT_STAGE
-        if session_path(uid).exists() and POOL.state.get(uid) != "unauthorized":
+        had_old = session_path(uid).exists() and not session_path(uid).is_symlink()
+        if had_old and POOL.state.get(uid) != "unauthorized" and pair_configured(uid):
             raise LinkProblem(
                 "Не удалось безопасно проверить имеющуюся сессию. "
                 + POOL.why(uid)
                 + " Новый запрос не выполнялся."
             )
+        # Пары на сервере нет — старый файл проверить нечем; вход в чате заменит
+        # его через publish_session с бэкапом и проверкой Telegram ID.
         chat_save(uid, stage="nick", old_db=file_stamp(session_path(uid)))
-        await illustrated(update, chat_ask_text(uid, "nick"), chat_kb(), "auth")
+        notice = (
+            "\n\nℹ️ Найден файл прежней сессии. После успешного входа он будет "
+            "сохранён в бэкап рядом с data и заменён."
+            if had_old
+            else ""
+        )
+        await illustrated(update, chat_ask_text(uid, "nick") + notice, chat_kb(), "auth")
         return CHAT_STAGE
 
     return await chat_guard(update, context, go())

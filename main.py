@@ -6,9 +6,14 @@ python main.py --check  локальная проверка конфигурац
 python main.py --login-window   окно на ЛИЧНОМ ПК: ник, свой номер, API, PIN, при необходимости 2FA
 python main.py --login          прежний альтернативный вход в приватном терминале
 
-Хостинг без терминала: /start из подключаемого аккаунта → Регистрация → ник → свой контакт.
-Бот покажет реальный способ доставки и ИМЯ одноразовой переменной. Только в закрытых
-секретах собственного хостинга задай её значение, вернись в бот → Продолжить вход.
+Хостинг без терминала: /start из подключаемого аккаунта → Регистрация → ник → номер →
+API ID → API Hash → код из Telegram → 2FA (если включён). Всё вводится прямо в чат бота;
+временная база хранится в data/.owner-link/<ID>/chat.session и удаляется после входа,
+отмены или истечения 10 минут. Публикация сессии идёт через publish_session с проверкой
+Telegram ID и бэкапом старой базы.
+Альтернатива через секреты хостинга: ник → свой контакт → бот покажет реальный способ
+доставки и ИМЯ одноразовой переменной. Только в закрытых секретах собственного хостинга
+задай её значение, вернись в бот → Продолжить вход.
 Срок локальной попытки 10 минут; Telegram может аннулировать код раньше. Если сохранение
 секрета перезапускает процесс, тот же data и кнопка /start восстанавливают попытку. Затем
 удали временные секреты. Никаких кодов/2FA в ботах, в коммитах, аргументах запуска или логах.
@@ -1341,9 +1346,9 @@ async def ask_nickname(update, context):
         warning = "\n\n" + str(ex)
     await page(
         update,
-        "Регистрация своего аккаунта · шаг 1 из 2\n\nКак назвать этот аккаунт в панели? Пришли только ник, например «Гамбия». Он не меняет имя в Telegram. Затем появится кнопка для твоего контакта.\n\nЗдесь не вводят API hash, код или пароль. Нужен цифровой PIN-пад — выбери вариант на ПК ниже. /cancel — отмена."
+        "Регистрация через секреты хостинга · шаг 1 из 2\n\nЭтот вариант нужен, только если пара TG_API_ID и TG_API_HASH уже задана в секретах хостинга, а код ты готов вводить там же.\n\nКак назвать этот аккаунт в панели? Пришли только ник, например «Гамбия». Он не меняет имя в Telegram. Затем появится кнопка для твоего контакта.\n\nОбычная регистрация с вводом номера, API и кода прямо в чате — кнопка «Регистрация · свой аккаунт» в главном меню. /cancel — отмена."
         + warning,
-        keys([btn("🔢 PIN-пад на моём ПК", "session:desktop")], back()),
+        keys([btn("‹ В главное меню", "back_main")]),
     )
     return "OWN_NICK"
 
@@ -3522,10 +3527,16 @@ async def menu_router(update, context):
             guest_menu(),
         )
         return MENU
-    if d == "g_reg" or d.startswith("auth:"):
+    if d == "g_reg":
+        return await chat_start(update, context)
+    if d.startswith("authc") or d.startswith("auth:"):
         try:
-            if d == "g_reg":
-                return await ask_nickname(update, context)
+            if d in ("authc:start", "authc_continue"):
+                return await chat_continue(update, context)
+            if d == "authc:resend":
+                return await chat_resend(update, context)
+            if d == "authc:cancel":
+                return await chat_cancel_action(update, context)
             active = load_pair(uid)
             if not active:
                 raise LinkProblem(
@@ -3774,11 +3785,33 @@ async def sweep_pairs():
                 LOG.warning("Проверка временной привязки: %s", type(e).__name__)
 
 
+async def sweep_chats():
+    root = DATA_DIR / ".owner-link"
+    if not root.is_dir() or root.is_symlink():
+        return
+    for d in root.iterdir():
+        if (
+            not re.fullmatch(r"[1-9][0-9]{0,17}", d.name)
+            or not d.is_dir()
+            or d.is_symlink()
+        ):
+            continue
+        uid = int(d.name)
+        try:
+            if chat_state(uid) and not chat_pending(uid):
+                async with POOL.locks.setdefault(uid, asyncio.Lock()):
+                    purge_chat(uid)
+                LOG.info("Чат-регистрация истекла и удалена.")
+        except (ValueError, OSError, LinkProblem) as e:
+            LOG.warning("Проверка чат-регистрации: %s", type(e).__name__)
+
+
 async def tidy_links():
     while True:
         await asyncio.sleep(60)
         try:
             await sweep_pairs()
+            await sweep_chats()
             # Stop expired paid modules without altering any stored configurations.
             for uid, mods in list(POOL.extras.items()):
                 if mods and any(not system_entitled(uid, n) for n in mods):
@@ -3852,12 +3885,637 @@ async def cancel(update, context):
         if pair_dir(uid).is_dir():
             async with POOL.locks.setdefault(uid, asyncio.Lock()):
                 purge_candidate(uid)
+                purge_chat(uid)
         context.user_data.pop("edit", None)
         context.user_data.pop("owner_link_label", None)
         await update.effective_message.reply_text(
             "Ввод отменён. Файл сессии не удалён.", reply_markup=ReplyKeyboardRemove()
         )
     return await home(update, context)
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Регистрация прямо в чате бота: ник → номер → API ID → API Hash → код → 2FA.
+# Временная база живёт только в data/.owner-link/<ID>/chat.session и удаляется
+# при отмене, ошибке, истечении срока или сразу после публикации сессии.
+# Публикация идёт через publish_session: бэкап старого файла, проверка Telegram
+# ID и запись users.json — та же защита, что и у входа через секреты.
+# ─────────────────────────────────────────────────────────────────────────────
+CHAT_STAGE = "TG_CHAT_LINK"
+CHAT_STEPS = ("nick", "phone", "api_id", "api_hash", "code", "2fa")
+CHAT_STAGE_LABELS = {
+    "nick": "ник",
+    "phone": "номер",
+    "api_id": "API ID",
+    "api_hash": "API Hash",
+    "code": "код Telegram",
+    "2fa": "пароль 2FA",
+}
+
+
+def chat_dir(uid):
+    d = pair_dir(uid)
+    if d.is_symlink():
+        raise LinkProblem("Небезопасный каталог привязок. Обратись к владельцу сервера.")
+    return d
+
+
+def chat_session_path(uid):
+    return chat_dir(uid) / "chat.session"
+
+
+def chat_request_path(uid):
+    return chat_dir(uid) / "chat_request.json"
+
+
+def purge_chat(uid):
+    """Удаляет только временные файлы чат-входа; готовую сессию не трогает."""
+    d = chat_dir(uid)
+    for name in (
+        "chat_request.json",
+        "chat.session",
+        "chat.session-journal",
+        "chat.session-wal",
+        "chat.session-shm",
+    ):
+        (d / name).unlink(missing_ok=True)
+
+
+def chat_state(uid):
+    p = chat_request_path(uid)
+    try:
+        if p.is_symlink() or not p.is_file():
+            return {}
+        r = read_dict(p)
+    except (ValueError, UnicodeError, OSError):
+        return {}
+    return r if r.get("mode") == "chat" else {}
+
+
+def chat_save(uid, **fields):
+    d = chat_dir(uid)
+    d.mkdir(mode=0o700, parents=True, exist_ok=True)
+    r = chat_state(uid)
+    r.update(fields)
+    r.update(mode="chat", until=int(time.time()) + PAIR_TTL)
+    save_dict(chat_request_path(uid), r)
+    return r
+
+
+def chat_pending(uid):
+    r = chat_state(uid)
+    if not r or type(r.get("until")) is not int or r["until"] <= time.time():
+        return {}
+    if r.get("stage") not in CHAT_STEPS:
+        return {}
+    return r
+
+
+def chat_kb(*, resend=False):
+    rows = []
+    if resend:
+        rows.append([btn("📲 Прислать код заново", "authc:resend")])
+    rows.append([btn("✖ Отменить регистрацию", "authc:cancel")])
+    rows.append(back())
+    return keys(*rows)
+
+
+def chat_ask_text(uid, stage):
+    number = CHAT_STEPS.index(stage) + 1 if stage in CHAT_STEPS else 0
+    head = f"🔑 Регистрация в боте · шаг {number} из 4\n\n"
+    if stage == "nick":
+        return head + (
+            "Как назвать аккаунт в панели? Пришли только ник, например «Гамбия».\n"
+            "Он не меняет имя в Telegram. Буквы обязательны; можно цифры, пробел, @, точку, дефис и подчёркивание.\n\n"
+            "Дальше: номер → API ID → API Hash → код из Telegram. Код и 2FA бот попросит не раньше последнего шага.\n\n"
+            "⚠️ Код и пароль 2FA пройдут через процесс этого бота. Используй только свой сервер и свой аккаунт.\n"
+            "/cancel — отмена."
+        )
+    if stage == "phone":
+        return head + (
+            "Пришли свой номер телефона в международном формате, например +79991234567.\n"
+            "Можно и кнопкой «Поделиться своим номером» — её предложит клавиатура Telegram.\n\n"
+            "Номер нужен только для запроса кода и не сохраняется в профиле.\n\n"
+            "/cancel — отмена."
+        )
+    if stage == "api_id":
+        return head + (
+            "Пришли API ID приложения Telegram — только цифры.\n\n"
+            "Где взять:\n"
+            "1. Зайди на my.telegram.org\n"
+            "2. API development tools\n"
+            "3. Скопируй поле api_id (например 12345678)\n\n"
+            "Без этой пары Telegram не выдаст код. Код входа и 2FA пока не вводи.\n\n"
+            "/cancel — отмена."
+        )
+    if stage == "api_hash":
+        return head + (
+            "Пришли API Hash — 32 символа из того же раздела my.telegram.org.\n\n"
+            "Сообщение с ним бот сразу удалит, если сможет, а значение положит только в локальный "
+            "файл настроек этой сессии (data/owner_app_<ID>.json).\n\n"
+            "Сразу после этого Telegram отправит код входа.\n\n"
+            "/cancel — отмена."
+        )
+    return ""
+
+
+def chat_code_prompt(r):
+    channel = str(r.get("delivery") or "")
+    where = DELIVERY_HELP.get(
+        channel, "Посмотри служебное сообщение Telegram в этом аккаунте."
+    )
+    return (
+        "📩 Код отправлен.\n\n"
+        "Способ доставки, выбранный Telegram: " + channel + "\n" + where + "\n\n"
+        "Пришли сюда код из этого сообщения (цифры или слово). "
+        "Если включён облачный пароль, следующим шагом бот попросит 2FA.\n\n"
+        "Код действует около 10 минут. /cancel — отмена."
+    )
+
+
+def chat_ask_2fa_text():
+    return (
+        "🔐 Код принят. Telegram требует облачный пароль (2FA).\n\n"
+        "Пришли пароль, который ты задал в Telegram: Настройки → Конфиденциальность → Облачный пароль.\n\n"
+        "Пароль уходит только в Telegram; в файлы он не сохраняется, а сообщение бот удалит, если сможет.\n"
+        "/cancel — отмена."
+    )
+
+
+def chat_finish(uid, r, me):
+    if file_stamp(session_path(uid)) != r.get("old_db"):
+        raise LinkProblem(
+            "Существующая сессия изменилась, пока шёл вход. Новый файл не опубликован; "
+            "отмени попытку и проверь сессию."
+        )
+    publish_session(chat_session_path(uid), uid, me, nickname=r.get("nick"))
+    purge_chat(uid)
+
+
+def chat_stage_prompt(uid, r):
+    stage = r.get("stage")
+    if stage in ("nick", "phone", "api_id", "api_hash"):
+        return chat_ask_text(uid, stage)
+    if stage == "code":
+        return chat_code_prompt(r)
+    if stage == "2fa":
+        return chat_ask_2fa_text()
+    return ""
+
+
+async def chat_guard(update, context, runner):
+    try:
+        return await runner
+    except (
+        LinkProblem,
+        errors.RPCError,
+        OSError,
+        sqlite3.Error,
+        ValueError,
+        RuntimeError,
+    ) as e:
+        try:
+            uid = valid_id(update.effective_user.id)
+            pending = chat_pending(uid)
+        except (ValueError, OSError, LinkProblem):
+            uid, pending = None, {}
+        if pending:
+            # Опечатка или сбой на шаге не рвут диалог: тот же шаг остаётся активным.
+            tail = chat_stage_prompt(uid, pending)
+            await page(
+                update,
+                "⚠️ " + cli_explanation(e) + ("\n\n" + tail if tail else ""),
+                chat_kb(resend=pending.get("stage") == "code"),
+            )
+            return CHAT_STAGE
+        await page(
+            update,
+            cli_explanation(e),
+            keys([btn("🔁 Начать заново", "g_reg")], back()),
+        )
+        return MENU
+
+
+async def chat_request_code(uid, *, nickname, phone, api_id, api_hash, old_db=None):
+    """Свежий SendCode в staging-базе. Клиент закрывается сразу; хэш хранится до ввода кода."""
+    uid = valid_id(uid)
+    async with POOL.locks.setdefault(uid, asyncio.Lock()):
+        if POOL.closing:
+            raise LinkProblem("Сервис останавливается; запрос не выполнялся.")
+        if POOL.active(uid):
+            raise LinkProblem("Сессия уже подключена. Открой главное меню.")
+        wait = cooldown(uid)
+        if wait:
+            raise LinkProblem(
+                f"Telegram уже получал запрос недавно. Повтори через {wait} с. Сохранённая сессия не тронута."
+            )
+        reserve_new_request(uid)
+        put_cooldown(uid, 75)
+        p = chat_session_path(uid)
+        cl = None
+        keep = False
+        try:
+            cl = live_client(p, api_id, api_hash)
+            await asyncio.wait_for(cl.connect(), 20)
+            sent = await asyncio.wait_for(cl.send_code_request(phone), 35)
+            channel = type(getattr(sent, "type", None)).__name__
+            LOG.info("Регистрация в чате: способ доставки %s", channel)
+            if channel not in DELIVERY_HELP or not getattr(
+                sent, "phone_code_hash", None
+            ):
+                raise LinkProblem(
+                    "Ответ Telegram: "
+                    + channel
+                    + ". Эта сборка такой способ не подтверждает. "
+                    "Код не запрашивался повторно; сохранённая сессия не тронута."
+                )
+            chat_save(
+                uid,
+                stage="code",
+                nick=nickname,
+                phone=phone,
+                phone_code_hash=sent.phone_code_hash,
+                delivery=channel,
+                api_id=api_id,
+                old_db=old_db,
+            )
+            keep = True
+        except errors.FloodWaitError as e:
+            keep = True
+            put_cooldown(uid, e.seconds)
+            raise
+        finally:
+            await disconnect_safely(cl, strict=True)
+            if not keep:
+                purge_chat(uid)
+
+
+async def chat_submit_code(uid, value):
+    uid = valid_id(uid)
+    async with POOL.locks.setdefault(uid, asyncio.Lock()):
+        if POOL.closing:
+            raise LinkProblem("Сервис останавливается. Попытка сохранена.")
+        r = chat_pending(uid)
+        if not r or r.get("stage") != "code":
+            raise LinkProblem("Активной попытки с кодом нет. Начни заново — /start.")
+        app = read_local_app(uid)
+        pair = api_pair(app.get("api_id"), app.get("api_hash"))
+        if not pair:
+            raise LinkProblem("Настройки приложения потеряны. Начни заново — /start.")
+        p = chat_session_path(uid)
+        if p.is_symlink() or not p.is_file():
+            raise LinkProblem("Временная сессия потеряна. Начни заново — /start.")
+        cl = None
+        discard = False
+        me = None
+        try:
+            cl = live_client(p, pair[0], pair[1])
+            await asyncio.wait_for(cl.connect(), 20)
+            if not await asyncio.wait_for(cl.is_user_authorized(), 16):
+                if r.get("delivery") == "SentCodeTypeEmailCode":
+                    await asyncio.wait_for(
+                        submit_owner_code(
+                            cl, r["phone"], r["delivery"], r["phone_code_hash"], value
+                        ),
+                        35,
+                    )
+                else:
+                    await asyncio.wait_for(
+                        cl.sign_in(
+                            phone=iso_phone(r["phone"])[1:],
+                            code=value,
+                            phone_code_hash=r["phone_code_hash"],
+                        ),
+                        35,
+                    )
+            me = await asyncio.wait_for(cl.get_me(), 18)
+            if not me or me.bot:
+                discard = True
+                raise LinkProblem("Telegram не подтвердил аккаунт. Сессия не сохранена.")
+            if me.id != uid:
+                discard = True
+                try:
+                    await asyncio.wait_for(cl.log_out(), 10)
+                except Exception:
+                    pass
+                raise LinkProblem(
+                    "Вход выполнен в аккаунт другого ID. Сессия не привязана."
+                )
+        except errors.SessionPasswordNeededError:
+            chat_save(uid, stage="2fa")
+            return "2fa"
+        except (errors.PhoneCodeInvalidError, errors.CodeInvalidError):
+            raise LinkProblem(
+                "Telegram отклонил код. Его можно ввести ещё раз или запросить новый кнопкой «Прислать код заново»."
+            ) from None
+        except (
+            errors.PhoneCodeExpiredError,
+            errors.EmailVerifyExpiredError,
+            errors.EmailHashExpiredError,
+        ):
+            chat_save(uid, stage="code")
+            raise LinkProblem(
+                "Срок кода истёк. Нажми «Прислать код заново», чтобы получить новый."
+            ) from None
+        except errors.FloodWaitError as e:
+            put_cooldown(uid, e.seconds)
+            raise
+        finally:
+            await disconnect_safely(cl, strict=True)
+            if discard:
+                purge_chat(uid)
+        chat_finish(uid, r, me)
+        return "ok"
+
+
+async def chat_submit_2fa(uid, value):
+    uid = valid_id(uid)
+    async with POOL.locks.setdefault(uid, asyncio.Lock()):
+        if POOL.closing:
+            raise LinkProblem("Сервис останавливается. Попытка сохранена.")
+        r = chat_pending(uid)
+        if not r or r.get("stage") != "2fa":
+            raise LinkProblem("Шаг с паролем сейчас не активен. Начни заново — /start.")
+        app = read_local_app(uid)
+        pair = api_pair(app.get("api_id"), app.get("api_hash"))
+        if not pair:
+            raise LinkProblem("Настройки приложения потеряны. Начни заново — /start.")
+        p = chat_session_path(uid)
+        if p.is_symlink() or not p.is_file():
+            raise LinkProblem("Временная сессия потеряна. Начни заново — /start.")
+        cl = None
+        discard = False
+        me = None
+        try:
+            cl = live_client(p, pair[0], pair[1])
+            await asyncio.wait_for(cl.connect(), 20)
+            if not await asyncio.wait_for(cl.is_user_authorized(), 16):
+                await asyncio.wait_for(cl.sign_in(password=value), 35)
+            me = await asyncio.wait_for(cl.get_me(), 18)
+            if not me or me.bot:
+                discard = True
+                raise LinkProblem("Telegram не подтвердил аккаунт. Сессия не сохранена.")
+            if me.id != uid:
+                discard = True
+                try:
+                    await asyncio.wait_for(cl.log_out(), 10)
+                except Exception:
+                    pass
+                raise LinkProblem(
+                    "Вход выполнен в аккаунт другого ID. Сессия не привязана."
+                )
+        except errors.PasswordHashInvalidError:
+            raise LinkProblem(
+                "Пароль 2FA не принят. Пришли пароль ещё раз или /cancel."
+            ) from None
+        except errors.FloodWaitError as e:
+            put_cooldown(uid, e.seconds)
+            raise
+        finally:
+            await disconnect_safely(cl, strict=True)
+            if discard:
+                purge_chat(uid)
+        chat_finish(uid, r, me)
+        return "ok"
+
+
+async def chat_success(update, context):
+    uid = valid_id(update.effective_user.id)
+    ok = await POOL.ensure(uid, resume=True)
+    if ok:
+        text = (
+            "✅ Сессия привязана к твоему Telegram ID, юзербот запущен.\n\n"
+            "Модули и настройки — в меню ниже. Это должен быть твой сервер и твой аккаунт."
+        )
+    else:
+        text = (
+            "Сессия сохранена, но автозапуск не удался: "
+            + POOL.why(uid)
+            + "\nНажми «Войти · моя сессия» или /start."
+        )
+    await illustrated(update, text, user_menu(), "menu")
+    return MENU
+
+
+async def chat_start(update, context):
+    async def go():
+        uid = valid_id(update.effective_user.id)
+        if not await member_ok(update, context):
+            return MENU
+        if load_pair(uid):
+            raise LinkProblem(
+                "На сервере уже начат вход через секреты хостинга. Заверши его кнопкой "
+                "«Продолжить вход» или нажми /cancel, затем начни заново."
+            )
+        if await POOL.ensure(uid):
+            return await home(update, context)
+        pending = chat_pending(uid)
+        if pending:
+            stage = pending["stage"]
+            if stage in ("nick", "phone", "api_id", "api_hash"):
+                await page(update, chat_ask_text(uid, stage), chat_kb())
+            elif stage == "code":
+                await page(update, chat_code_prompt(pending), chat_kb(resend=True))
+            else:
+                await page(update, chat_ask_2fa_text(), chat_kb())
+            return CHAT_STAGE
+        if session_path(uid).exists() and POOL.state.get(uid) != "unauthorized":
+            raise LinkProblem(
+                "Не удалось безопасно проверить имеющуюся сессию. "
+                + POOL.why(uid)
+                + " Новый запрос не выполнялся."
+            )
+        chat_save(uid, stage="nick", old_db=file_stamp(session_path(uid)))
+        await illustrated(update, chat_ask_text(uid, "nick"), chat_kb(), "auth")
+        return CHAT_STAGE
+
+    return await chat_guard(update, context, go())
+
+
+async def chat_continue(update, context):
+    async def go():
+        uid = valid_id(update.effective_user.id)
+        if not await member_ok(update, context):
+            return MENU
+        if POOL.active(uid):
+            return await home(update, context)
+        r = chat_pending(uid)
+        if not r:
+            raise LinkProblem(
+                "Время регистрации истекло или она отменена. Начни заново — /start."
+            )
+        stage = r["stage"]
+        if stage in ("nick", "phone", "api_id", "api_hash"):
+            await page(update, chat_ask_text(uid, stage), chat_kb())
+        elif stage == "code":
+            await page(update, chat_code_prompt(r), chat_kb(resend=True))
+        else:
+            await page(update, chat_ask_2fa_text(), chat_kb())
+        return CHAT_STAGE
+
+    return await chat_guard(update, context, go())
+
+
+async def chat_resend(update, context):
+    async def go():
+        uid = valid_id(update.effective_user.id)
+        if not await member_ok(update, context):
+            return MENU
+        r = chat_pending(uid)
+        if not r:
+            raise LinkProblem("Активной регистрации нет. Начни заново — /start.")
+        if r.get("stage") == "2fa":
+            raise LinkProblem(
+                "Сейчас нужен пароль 2FA, а не новый код. Пришли пароль текстом или /cancel."
+            )
+        if r.get("stage") != "code":
+            raise LinkProblem("Код ещё не запрашивался. Продолжи с текущего шага.")
+        app = read_local_app(uid)
+        pair = api_pair(app.get("api_id"), app.get("api_hash"))
+        if not pair:
+            raise LinkProblem("Настройки приложения потеряны. Начни заново — /start.")
+        await chat_request_code(
+            uid,
+            nickname=r.get("nick"),
+            phone=r.get("phone"),
+            api_id=pair[0],
+            api_hash=pair[1],
+            old_db=r.get("old_db"),
+        )
+        fresh = chat_pending(uid) or r
+        await page(update, chat_code_prompt(fresh), chat_kb(resend=True))
+        return CHAT_STAGE
+
+    return await chat_guard(update, context, go())
+
+
+async def chat_cancel_action(update, context):
+    uid = valid_id(update.effective_user.id)
+    try:
+        purge_chat(uid)
+    except (ValueError, OSError, LinkProblem):
+        LOG.warning("Не удалось удалить временные файлы чат-входа.")
+    context.user_data.pop("chat_link", None)
+    await page(
+        update,
+        "Регистрация отменена. Временные файлы удалены; сохранённая сессия не тронута.",
+        guest_menu(),
+    )
+    return MENU
+
+
+async def chat_not_text(update, context):
+    uid = valid_id(update.effective_user.id)
+    r = chat_pending(uid)
+    if not r:
+        return await home(update, context)
+    await page(
+        update,
+        "Сейчас бот ждёт текстовый ответ. Пришли значение сообщением или нажми /cancel.",
+        chat_kb(resend=r.get("stage") == "code"),
+    )
+    return CHAT_STAGE
+
+
+async def chat_stage_text(update, context):
+    async def go():
+        uid = valid_id(update.effective_user.id)
+        msg = update.effective_message
+        if not msg:
+            return CHAT_STAGE
+        r = chat_pending(uid)
+        if not r:
+            raise LinkProblem(
+                "Регистрация истекла или отменена. Начни заново — /start."
+            )
+        stage = r["stage"]
+        if getattr(msg, "forward_origin", None) or getattr(msg, "via_bot", None):
+            raise LinkProblem("Введи значение самостоятельно, не пересылай сообщение.")
+        contact = getattr(msg, "contact", None)
+        if contact is not None and stage == "phone":
+            if contact.user_id != uid:
+                raise LinkProblem(
+                    "Нужен твой собственный контакт от этого аккаунта — кнопка "
+                    "«Поделиться своим номером» в этом чате. Чужой контакт не подходит."
+                )
+            phone = iso_phone(contact.phone_number)
+            chat_save(uid, stage="api_id", phone=phone)
+            await page(update, chat_ask_text(uid, "api_id"), chat_kb())
+            return CHAT_STAGE
+        if contact is not None:
+            raise LinkProblem("Контакт сейчас не нужен — пришли текстом то, что просит бот.")
+        raw = (msg.text or "").strip()
+        if not raw:
+            raise LinkProblem("Пришли ответ текстом.")
+        if stage == "nick":
+            nick = valid_nickname(raw)
+            chat_save(uid, stage="phone", nick=nick)
+            await page(update, chat_ask_text(uid, "phone"), chat_kb())
+            return CHAT_STAGE
+        if stage == "phone":
+            phone = iso_phone(raw)
+            chat_save(uid, stage="api_id", phone=phone)
+            await page(update, chat_ask_text(uid, "api_id"), chat_kb())
+            return CHAT_STAGE
+        if stage == "api_id":
+            if not re.fullmatch(r"[0-9]{1,10}", raw) or not 0 < int(raw) < 2 ** 31:
+                raise LinkProblem(
+                    "API ID — только цифры (до 10 знаков), например 12345678. "
+                    "Скопируй поле api_id на my.telegram.org."
+                )
+            chat_save(uid, stage="api_hash", api_id=int(raw))
+            await page(update, chat_ask_text(uid, "api_hash"), chat_kb())
+            return CHAT_STAGE
+        if stage == "api_hash":
+            pair = api_pair(r.get("api_id"), raw)
+            if not pair:
+                raise LinkProblem(
+                    "API Hash — ровно 32 символа 0-9a-f. Скопируй поле api_hash "
+                    "из того же раздела my.telegram.org."
+                )
+            try:
+                await msg.delete()
+            except TelegramError:
+                LOG.info("Сообщение с API Hash не удалено: нет прав в этом чате.")
+            save_dict(
+                local_app_path(uid),
+                {"schema": 1, "owner_id": uid, "api_id": pair[0], "api_hash": pair[1]},
+            )
+            await chat_request_code(
+                uid,
+                nickname=r.get("nick"),
+                phone=r.get("phone"),
+                api_id=pair[0],
+                api_hash=pair[1],
+                old_db=r.get("old_db"),
+            )
+            fresh = chat_pending(uid) or r
+            await page(update, chat_code_prompt(fresh), chat_kb(resend=True))
+            return CHAT_STAGE
+        if stage == "code":
+            if len(raw) > 256:
+                raise LinkProblem(
+                    "Слишком длинное значение для кода. Пришли только код из сообщения Telegram."
+                )
+            try:
+                await msg.delete()
+            except TelegramError:
+                pass
+            outcome = await chat_submit_code(uid, raw)
+            if outcome == "2fa":
+                await page(update, chat_ask_2fa_text(), chat_kb())
+                return CHAT_STAGE
+            return await chat_success(update, context)
+        if stage == "2fa":
+            try:
+                await msg.delete()
+            except TelegramError:
+                pass
+            await chat_submit_2fa(uid, raw)
+            return await chat_success(update, context)
+        raise LinkProblem("Неожиданный шаг регистрации. Начни заново — /start.")
+
+    return await chat_guard(update, context, go())
 
 
 class PollingUpdater(Updater):
@@ -3912,6 +4570,16 @@ def build_app(token, *, bot=None):
                         filters.ChatType.PRIVATE & filters.TEXT & ~filters.COMMAND,
                         not_contact,
                     ),
+                ],
+                CHAT_STAGE: [
+                    CallbackQueryHandler(menu_router),
+                    CommandHandler("start", cmd_start),
+                    MessageHandler(
+                        filters.ChatType.PRIVATE & (filters.CONTACT | filters.TEXT)
+                        & ~filters.COMMAND,
+                        chat_stage_text,
+                    ),
+                    MessageHandler(filters.ChatType.PRIVATE, chat_not_text),
                 ],
                 "SET_IMAGES": [
                     CallbackQueryHandler(menu_router),
@@ -4854,6 +5522,7 @@ def main():
                 "MENU",
                 "OWN_NICK",
                 "OWN_CONTACT",
+                CHAT_STAGE,
                 "RUBUP_EDIT_LINK",
                 "RUBUP_EDIT_TEXT",
             }.issubset(probe.handlers[0][0].states):
